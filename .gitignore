@@ -1,0 +1,8 @@
+bin/
+obj/
+output/
+dist/
+Live/Native/*.dll
+Live/Native/*.obj
+Live/Native/*.lib
+Live/Native/*.exp

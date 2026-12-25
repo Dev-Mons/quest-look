@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Tests/**/*.cs" />
+    <Compile Remove="Simulator/**/*.cs" />
+    <Page Remove="Simulator/**/*.xaml" />
+    <InternalsVisibleTo Include="QuestLook.Simulator" />
+    <InternalsVisibleTo Include="TurnChecks" />
+    <Compile Include="../ArrowDetector.cs" Link="ArrowDetector.cs"/>
+    <PackageReference Include="OpenCvSharp4" Version="4.11.0.20250507" />
+    <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.11.0.20250507" />
+    <None Include="Native/WindowCapture.dll" CopyToOutputDirectory="PreserveNewest" TargetPath="WindowCapture.dll" />
+  </ItemGroup>
+  <Target Name="BuildWindowCapture" BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true'"
+          Inputs="Native/WindowCapture.cpp;Native/build.cmd" Outputs="Native/WindowCapture.dll">
+    <Exec Command="call Native\build.cmd" />
+  </Target>
+</Project>
