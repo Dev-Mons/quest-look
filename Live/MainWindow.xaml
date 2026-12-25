@@ -40,6 +40,11 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.45"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
         <Style x:Key="Tool" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
             <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
@@ -93,6 +98,15 @@
                         <Run x:Name="AlignLabel" Foreground="{StaticResource Mint}"/> 켜기/끄기　<Run x:Name="StopLabel" Foreground="{StaticResource Mint}"/> 중단
                     </TextBlock>
                 </DockPanel>
+                <Border Name="UpdateBanner" Visibility="Collapsed" Background="{StaticResource Panel}" CornerRadius="8" Padding="10" Margin="0,10,0,0">
+                    <StackPanel>
+                        <TextBlock Name="UpdateTitle" TextWrapping="Wrap" Foreground="{StaticResource Mint}"/>
+                        <DockPanel Margin="0,8,0,0">
+                            <Button Name="DismissUpdateButton" DockPanel.Dock="Right" Width="64" Height="32" Content="닫기" Click="DismissUpdate"/>
+                            <Button Name="BannerInstall" Margin="0,0,8,0" Height="32" Content="지금 업데이트" Click="InstallUpdate"/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
                 <Border Name="CriticalBanner" Visibility="Collapsed" Background="#2B171D" BorderBrush="#D96B78" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,10,0,0">
                     <StackPanel>
                         <DockPanel>
@@ -124,16 +138,16 @@
                 <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="9"/><ColumnDefinition/></Grid.ColumnDefinitions>
                     <Button Name="Auto" Content="WoW 자동 감지" Click="ChooseAuto"/>
-                    <Button Grid.Column="2" Content="화살표 위치 지정" Click="ChoosePoint" Background="{StaticResource Mint}" Foreground="#082920"/>
+                    <Button Name="ChoosePointButton" Grid.Column="2" Content="화살표 위치 지정" Click="ChoosePoint" Background="{StaticResource Mint}" Foreground="#082920"/>
                 </Grid>
                 <Button Name="Pause" Click="TogglePause" Margin="0,9,0,0" Content="인식 일시 정지"/>
             </StackPanel>
             <Grid Name="SettingsPage" Visibility="Collapsed" Margin="18,6,18,18">
                 <Grid.RowDefinitions>
-                    <RowDefinition/><RowDefinition Height="Auto"/>
+                    <RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <StackPanel>
+                <StackPanel Margin="0,0,10,0">
                     <DockPanel Margin="0,0,0,10">
                         <Button DockPanel.Dock="Right" Background="Transparent" Foreground="{StaticResource Soft}" Click="Defaults" Width="85" Height="32" FontSize="13" Content="기본값 복원"/>
                         <TextBlock Text="정렬 설정" FontSize="22" FontWeight="Bold"/>
@@ -193,10 +207,20 @@
                         <Button Name="LeftButton" DockPanel.Dock="Right" Width="126" Height="34" Click="ListenForKey" AutomationProperties.Name="왼쪽 회전 키"/>
                         <TextBlock VerticalAlignment="Center" Text="왼쪽 회전"/>
                     </DockPanel>
+                    <DockPanel Margin="0,0,0,6">
+                        <Button Name="AddLeft" DockPanel.Dock="Right" Width="126" Height="32" Click="ListenForKey" AutomationProperties.Name="왼쪽 회전 키 추가"/>
+                        <TextBlock VerticalAlignment="Center" Foreground="{StaticResource Soft}" Text="왼쪽 회전 시 함께 누를 키"/>
+                    </DockPanel>
+                    <WrapPanel Name="LeftExtras" Margin="0,0,0,8"/>
                     <DockPanel Margin="0,0,0,8">
                         <Button Name="RightButton" DockPanel.Dock="Right" Width="126" Height="34" Click="ListenForKey" AutomationProperties.Name="오른쪽 회전 키"/>
                         <TextBlock VerticalAlignment="Center" Text="오른쪽 회전"/>
                     </DockPanel>
+                    <DockPanel Margin="0,0,0,6">
+                        <Button Name="AddRight" DockPanel.Dock="Right" Width="126" Height="32" Click="ListenForKey" AutomationProperties.Name="오른쪽 회전 키 추가"/>
+                        <TextBlock VerticalAlignment="Center" Foreground="{StaticResource Soft}" Text="오른쪽 회전 시 함께 누를 키"/>
+                    </DockPanel>
+                    <WrapPanel Name="RightExtras" Margin="0,0,0,8"/>
                     <DockPanel Margin="0,0,0,8">
                         <Button Name="AlignButton" DockPanel.Dock="Right" Width="126" Height="34" Click="ListenForKey" AutomationProperties.Name="정렬 단축키"/>
                         <TextBlock VerticalAlignment="Center" Text="자동 정렬 켜기 / 끄기"/>
@@ -205,11 +229,22 @@
                         <Button Name="StopButton" DockPanel.Dock="Right" Width="126" Height="34" Click="ListenForKey" AutomationProperties.Name="중단 단축키"/>
                         <TextBlock VerticalAlignment="Center" Text="긴급 중단"/>
                     </DockPanel>
+                    <Border Name="UpdatePanel" Background="{StaticResource Panel}" Margin="0,14,0,0" Padding="12" CornerRadius="10">
+                        <StackPanel>
+                            <DockPanel>
+                                <Button Name="CheckButton" DockPanel.Dock="Right" Content="업데이트 확인" Width="120" Height="34" Click="ManualCheck"/>
+                                <TextBlock Name="CurrentVersion" VerticalAlignment="Center" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            </DockPanel>
+                            <CheckBox Name="CheckAtStartup" Foreground="#ECF4FB" Margin="0,10,0,0" Content="시작할 때 자동으로 업데이트 확인"/>
+                            <TextBlock Name="UpdateStatus" Margin="0,8,0,0" FontSize="13" Foreground="{StaticResource Soft}" TextWrapping="Wrap"/>
+                            <Button Name="SettingsInstall" Visibility="Collapsed" Content="지금 업데이트" Click="InstallUpdate" Height="34" Margin="0,8,0,0"/>
+                        </StackPanel>
+                    </Border>
                     <TextBlock Text="설정 중에는 정렬이 꺼집니다. 설정을 닫고 OFF 버튼이나 게임 내 정렬 키로 다시 켜세요." TextWrapping="Wrap" Foreground="{StaticResource Soft}" FontSize="13" Margin="0,8,0,0"/>
-                    <TextBlock Name="Validation" FontSize="13" TextWrapping="Wrap" Foreground="#FFCA7B" Margin="0,4,0,0"/>
                 </StackPanel>
                 </ScrollViewer>
-                <Grid Grid.Row="1" Margin="0,12,0,0">
+                <TextBlock Grid.Row="1" Name="Validation" FontSize="13" TextWrapping="Wrap" Foreground="#FFCA7B" Margin="0,4,0,0"/>
+                <Grid Grid.Row="2" Margin="0,12,0,0">
                     <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="9"/><ColumnDefinition/></Grid.ColumnDefinitions>
                     <Button Click="DiscardSettings" Content="취소"/>
                     <Button Grid.Column="2" Name="SaveButton" Click="SaveSettings" Background="{StaticResource Mint}" Foreground="#082920" Content="설정 저장"/>
@@ -220,7 +255,7 @@
                 <local:Dial xmlns:local="clr-namespace:QuestLook.Live" x:Name="SmallDial" Height="80" Width="94" HorizontalAlignment="Left" Margin="4,0,0,0"/>
                 <StackPanel Margin="105,0,0,0" VerticalAlignment="Center">
                     <TextBlock x:Name="SmallAngle" FontWeight="Bold" Foreground="{StaticResource Mint}" FontSize="27"/>
-                    <TextBlock x:Name="SmallText" Foreground="{StaticResource Soft}" FontSize="13"/>
+                    <TextBlock x:Name="SmallText" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Soft}" FontSize="13"/>
                 </StackPanel>
             </Grid>
         </StackPanel>

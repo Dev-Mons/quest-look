@@ -50,10 +50,12 @@ public partial class MainWindow : Window
         StopButton.LostKeyboardFocus += EndListening;
         LeftButton.LostKeyboardFocus += EndListening;
         RightButton.LostKeyboardFocus += EndListening;
+        AddLeft.LostKeyboardFocus += EndListening;
+        AddRight.LostKeyboardFocus += EndListening;
         Interval.TextChanged += (_, _) => ValidateDraft();
         ManualDelay.TextChanged += (_, _) => ValidateDraft();
         var work = SystemParameters.WorkArea;
-        SettingsPage.MaxHeight = Math.Max(100, work.Height - 80);
+        SettingsPage.MaxHeight = Math.Max(100, work.Height - 92);
         Left = work.Right - Width - 20;
         Top = work.Top + 20;
         timer.Tick += (_, _) =>
@@ -83,7 +85,8 @@ public partial class MainWindow : Window
             string action = !keys.Monitoring ? "수동 입력 감지 불가" :
                 hotkey?.Conflict == true ? $"{AlignLabel.Text} 사용 중" :
                 enabled && hotkey?.InGame == false ? "게임 창 대기" : turn.Status;
-            string state = action.EndsWith(" 누르는 중") || action == "정렬 확인 중" ? "정렬 중" :
+            string state = action.EndsWith(" 누르는 중") ? action[..^" 누르는 중".Length] :
+                action == "정렬 확인 중" ? "정렬 중" :
                 action.Length > 0 ? action : paused ? "인식 정지" :
                 !enabled ? "정렬 꺼짐" : displayedOrigin == null ? "화면 대기" :
                 Direction.Text == "정면" ? "정면 유지" : intervalLabel;
@@ -137,7 +140,7 @@ public partial class MainWindow : Window
             {
                 SmallText.Text = (enabled ? "ON · " : "OFF · ") + (action.Length > 0 ? state : compactStatus);
                 SmallText.Foreground = (Brush)FindResource("Soft");
-                Compact.ToolTip = null;
+                Compact.ToolTip = action.Length > 0 ? action : null;
             }
             ToggleState.Content = enabled ? "ON" : "OFF";
             ToggleState.Foreground = (Brush)FindResource(enabled ? "Mint" : "Soft");
@@ -154,21 +157,155 @@ public partial class MainWindow : Window
             AppDomain.CurrentDomain.ProcessExit += EmergencyRelease;
             AppDomain.CurrentDomain.UnhandledException += EmergencyRelease;
         };
-        Loaded += (_, _) => { timer.Start(); Start(); };
-        Closing += (_, _) =>
+        CurrentVersion.Text = $"현재 버전 {AutoUpdater.Current}";
+        Loaded += async (_, _) =>
         {
+            timer.Start();
+            Start();
+            if (settings.CheckUpdatesOnStartup && !startupChecked)
+            {
+                startupChecked = true;
+                await CheckForUpdates(true);
+            }
+        };
+        Closing += (_, e) =>
+        {
+            // Keep the dispatcher alive until the download streams and temp folder are closed.
+            if (installing)
+            {
+                e.Cancel = true;
+                closeAfterCleanup = true;
+                IsEnabled = false;
+                timer.Stop();
+                Stop();
+                updateLifetime.Cancel();
+                return;
+            }
+            updateLifetime.Cancel();
             timer.Stop();
             Stop();
             releaseTimer?.Dispose();
             hotkey?.Dispose();
             Interlocked.Exchange(ref watchdog, null)?.Dispose();
+            turn.Reset(); // Retry any failed releases after stopping the watchdog.
             keys.Dispose();
             AppDomain.CurrentDomain.ProcessExit -= EmergencyRelease;
             AppDomain.CurrentDomain.UnhandledException -= EmergencyRelease;
         };
     }
 
-    void EmergencyRelease(object? sender, EventArgs e) => turn.Reset();
+    readonly CancellationTokenSource updateLifetime = new();
+    bool startupChecked, installing, closeAfterCleanup;
+    AppRelease? pendingRelease;
+
+    void UpdateBusy(bool busy)
+    {
+        CheckButton.IsEnabled = BannerInstall.IsEnabled = SettingsInstall.IsEnabled = !busy;
+    }
+
+    internal void ShowRelease(AppRelease? release)
+    {
+        pendingRelease = release != null && release.Version > AutoUpdater.Current ? release : null;
+        UpdateStatus.Text = release == null ? "게시된 안정 릴리스가 없습니다." :
+            pendingRelease == null ? "최신 버전입니다." : $"새 버전 {release.Version}을 사용할 수 있습니다.";
+        SettingsInstall.Visibility = UpdateBanner.Visibility =
+            pendingRelease == null ? Visibility.Collapsed : Visibility.Visible;
+        if (pendingRelease != null)
+            UpdateTitle.Text = $"업데이트 가능 · {AutoUpdater.Current} → {pendingRelease.Version}";
+    }
+
+    internal async Task CheckForUpdates(bool automatic, System.Net.Http.HttpClient? client = null)
+    {
+        UpdateBusy(true);
+        UpdateStatus.Text = "업데이트 확인 중…";
+        try
+        {
+            var release = await AutoUpdater.CheckAsync(updateLifetime.Token, client);
+            if (!updateLifetime.IsCancellationRequested) ShowRelease(release);
+        }
+        catch (OperationCanceledException) when (!updateLifetime.IsCancellationRequested)
+        {
+            UpdateStatus.Text = automatic ? "" : "업데이트 확인 시간이 초과되었습니다. 잠시 후 다시 시도하세요.";
+        }
+        catch (Exception ex)
+        {
+            UpdateStatus.Text = automatic ? "" : $"업데이트 확인 실패. 네트워크와 GitHub 요청 제한을 확인하세요. {ex.Message}";
+        }
+        finally { UpdateBusy(false); }
+    }
+
+    async void ManualCheck(object sender, RoutedEventArgs e) => await CheckForUpdates(false);
+
+    void DismissUpdate(object sender, RoutedEventArgs e)
+    {
+        if (!installing) UpdateBanner.Visibility = Visibility.Collapsed;
+    }
+
+    void SetInstalling(bool value)
+    {
+        installing = value;
+        DismissUpdateButton.IsEnabled = LogButton.IsEnabled = ChoosePointButton.IsEnabled = !value;
+        UpdateBusy(value);
+    }
+
+    async void InstallUpdate(object sender, RoutedEventArgs e) =>
+        await InstallAsync((release, temp, token) => AutoUpdater.PrepareAsync(release, temp, token));
+
+    internal async Task InstallAsync(Func<AppRelease, string, CancellationToken, Task<string>> prepare)
+    {
+        if (installing || pendingRelease is not { } release) return;
+        SetInstalling(true);
+        UpdateTitle.Text = UpdateStatus.Text = "업데이트 다운로드 및 검증 중…";
+        string? temp = null;
+        bool resumeCapture = false;
+        try
+        {
+            string install = AppContext.BaseDirectory;
+            AutoUpdater.CheckInstallFolder(install);
+            temp = System.IO.Directory.CreateTempSubdirectory("QuestLook-").FullName;
+            var token = updateLifetime.Token;
+            var stage = await Task.Run(() => prepare(release, temp, token), token);
+            token.ThrowIfCancellationRequested();
+            resumeCapture = capture != null;
+            Stop(); // Cancels capture, unregisters the hotkey and calls turn.Reset().
+            if (turn.Status.EndsWith("해제 실패"))
+                throw new InvalidOperationException("회전 키 해제에 실패했습니다. 키를 직접 눌렀다 놓아 주세요.");
+            using var helper = AutoUpdater.Launch(temp, stage, install, Environment.ProcessId);
+            temp = null; // The helper owns cleanup after this point.
+            installing = false;
+            if (Application.Current is { } app) app.Shutdown();
+            else Close();
+        }
+        catch (Exception ex)
+        {
+            if (updateLifetime.IsCancellationRequested) return;
+            if (resumeCapture) Start();
+            string error = ex is UnauthorizedAccessException ? "설치 폴더에 쓰기 권한이 없습니다." :
+                ex is OperationCanceledException ? "다운로드 시간이 초과되었습니다." : ex.Message;
+            UpdateTitle.Text = UpdateStatus.Text = $"업데이트 실패 · {error}";
+            UpdateBanner.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            SetInstalling(false);
+            if (temp != null)
+            {
+                try { System.IO.Directory.Delete(temp, true); }
+                catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+                {
+                    System.Diagnostics.Trace.TraceWarning($"업데이트 임시 폴더 정리 실패: {ex.Message}");
+                }
+            }
+            if (closeAfterCleanup && !Dispatcher.HasShutdownStarted)
+                _ = Dispatcher.InvokeAsync(Close);
+        }
+    }
+
+    void EmergencyRelease(object? sender, EventArgs e)
+    {
+        turn.Reset();
+        turn.Tick(TurnController.Now);
+    }
 
     void WatchdogTick()
     {
@@ -261,6 +398,7 @@ public partial class MainWindow : Window
 
     void SaveLog(object sender, RoutedEventArgs e)
     {
+        if (installing) return;
         var entries = turn.History();
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
@@ -313,6 +451,7 @@ public partial class MainWindow : Window
 
     void ChoosePoint(object sender, RoutedEventArgs e)
     {
+        if (installing) return;
         bool wasPaused = paused;
         Stop();
         Hide();

@@ -1,5 +1,7 @@
+using System.Collections.Immutable;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Windows.Input;
 
@@ -9,6 +11,31 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
     Key Left = Key.Q, Key Right = Key.E, decimal IntervalSeconds = 0,
     decimal ManualDelaySeconds = TurnSettings.DefaultManualDelay)
 {
+    public bool CheckUpdatesOnStartup { get; init; } = true;
+    public ImmutableArray<Key> LeftExtraKeys { get; init; } = [];
+    public ImmutableArray<Key> RightExtraKeys { get; init; } = [];
+
+    (int, Key, Key, Key, Key, decimal, decimal, bool) Values =>
+        (Tolerance, Align, Stop, Left, Right, IntervalSeconds, ManualDelaySeconds, CheckUpdatesOnStartup);
+
+    static bool SameKeys(ImmutableArray<Key> a, ImmutableArray<Key> b) =>
+        a.IsDefault == b.IsDefault && a.AsSpan().SequenceEqual(b.AsSpan());
+
+    public bool Equals(TurnSettings? other) => other is not null && Values == other.Values &&
+        SameKeys(LeftExtraKeys, other.LeftExtraKeys) && SameKeys(RightExtraKeys, other.RightExtraKeys);
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Values);
+        foreach (var keys in new[] { LeftExtraKeys, RightExtraKeys })
+        {
+            hash.Add(keys.IsDefault ? -1 : keys.Length);
+            foreach (var key in keys.AsSpan()) hash.Add(key);
+        }
+        return hash.ToHashCode();
+    }
+
     public const int Min = 1, Max = 30;
     public const decimal DefaultManualDelay = 1, MaxManualDelay = 30;
     public static readonly string FilePath = Path.Combine(
@@ -18,6 +45,14 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
         WriteIndented = true,
         Converters = { new JsonStringEnumConverter<Key>(allowIntegerValues: false) }
     };
+
+    public bool Reserved(Key key) => key == Align || key == Stop || key == Left || key == Right;
+    bool AllowedExtra(Key key) => Allowed(key, false) && !Reserved(key);
+    bool ValidExtras(ImmutableArray<Key> keys) => !keys.IsDefault && keys.All(AllowedExtra)
+        && keys.Distinct().Count() == keys.Length;
+
+    public IEnumerable<Key> TurnKeys(bool left) => left ? LeftExtraKeys.Prepend(Left) : RightExtraKeys.Prepend(Right);
+    public static string Combination(IEnumerable<Key> keys) => string.Join(" + ", keys.Select(Label));
 
     public static bool Allowed(Key key, bool stop) => key switch
     {
@@ -50,7 +85,8 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
     public bool Valid => Tolerance is >= Min and <= Max &&
         ValidInterval(IntervalSeconds) && ValidManualDelay(ManualDelaySeconds) &&
         new[] { Align, Stop, Left, Right }.Distinct().Count() == 4 &&
-        Allowed(Align, false) && Allowed(Stop, true) && Allowed(Left, false) && Allowed(Right, false);
+        Allowed(Align, false) && Allowed(Stop, true) && Allowed(Left, false) && Allowed(Right, false) &&
+        ValidExtras(LeftExtraKeys) && ValidExtras(RightExtraKeys);
 
     public static bool ValidInterval(decimal seconds) =>
         seconds is >= 0 and <= 3600 && decimal.Round(seconds, 3) == seconds;
@@ -58,16 +94,33 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
     public static bool ValidManualDelay(decimal seconds) =>
         seconds is >= 0 and <= MaxManualDelay && decimal.Round(seconds, 3) == seconds;
 
+    // Read extra bindings separately so one malformed entry cannot reset other settings.
+    ImmutableArray<Key> ReadExtras(JsonNode? node)
+    {
+        if (node is not JsonArray items) return [];
+        var names = Enum.GetNames<Key>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var result = ImmutableArray.CreateBuilder<Key>();
+        foreach (var item in items)
+            if (item is JsonValue value && value.TryGetValue<string>(out var name) && names.Contains(name)
+                && Enum.TryParse<Key>(name, true, out var key) && AllowedExtra(key) && !result.Contains(key))
+                result.Add(key);
+        return result.ToImmutable();
+    }
+
     public static TurnSettings Load(string path)
     {
         try
         {
-            var s = JsonSerializer.Deserialize<TurnSettings>(File.ReadAllText(path), Json);
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject data) return new();
+            data.Remove(nameof(LeftExtraKeys), out var left);
+            data.Remove(nameof(RightExtraKeys), out var right);
+            var s = data.Deserialize<TurnSettings>(Json);
             if (s != null && !ValidManualDelay(s.ManualDelaySeconds))
                 s = s with { ManualDelaySeconds = DefaultManualDelay };
-            if (s?.Valid == true) return s;
+            if (s?.Valid == true)
+                return s with { LeftExtraKeys = s.ReadExtras(left), RightExtraKeys = s.ReadExtras(right) };
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { }
         return new();
     }
 

@@ -1,6 +1,15 @@
+using System.Windows.Threading;
+using System.Diagnostics;
+using System.Net.Http;
+using System.IO.Compression;
+using System.Security.Cryptography;
 using QuestLook.Live;
 using System.Windows.Input;
 using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 static void Check(bool result, string message)
 {
@@ -402,6 +411,266 @@ Check(Capture.FrameTime(0, 1000) == 1000 && Capture.FrameTime(1, 1000) == 1000 &
     Capture.FrameTime(9000000, 1000) == 900, "Normalize missing and divergent timestamps, keeping valid frame age");
 Console.WriteLine("Manual pause, resume delay and capture timestamp checks passed.");
 
+var combos = new TurnSettings { LeftExtraKeys = [Key.D, Key.Space], RightExtraKeys = [Key.Space, Key.A] };
+Check(combos.Valid && !(combos with { LeftExtraKeys = [Key.D, Key.D] }).Valid, "Per-direction duplicates");
+foreach (var key in new[] { Key.F8, Key.F12, Key.Q, Key.E, Key.LeftCtrl })
+    Check(!(combos with { RightExtraKeys = [key] }).Valid, $"Reject invalid extra {key}");
+
+TurnController StartCombo(FakeKeys keys, int angle = -50)
+{
+    var turn = new TurnController(keys);
+    turn.Configure(combos);
+    turn.Observe(Frame(angle, 0), 0);
+    turn.Toggle(12, 0);
+    return turn;
+}
+
+{
+    var keys = new FakeKeys { PhysicalKey = Key.Space };
+    var turn = StartCombo(keys);
+    Check(turn.Enabled && keys.Attempts.Count == 0, "Held extra alone prevents a turn");
+    keys.PhysicalKey = Key.None;
+    turn.Observe(Frame(-50, 10), 10);
+    Check(keys.Events.Count == 3, "Start once extra is released");
+    turn.Reset();
+}
+{
+    var turn = StartCombo(new FakeKeys(), -18);
+    double scheduled = 0;
+    turn.ScheduleRelease = deadline => scheduled = deadline;
+    turn.Tick(101);
+    turn.Observe(Frame(-9, 250), 250);
+    Check(Math.Abs(scheduled - 351) < 0.01, "Learn rate from first hold");
+    turn.Configure(combos with { LeftExtraKeys = [Key.Space] });
+    turn.Toggle(12, 250);
+    Check(Math.Abs(scheduled - 300) < 0.01, "Changing extras alone resets rate to 180 degrees/s");
+    turn.Reset();
+}
+Console.WriteLine("Held extra guard and rate reset passed.");
+
+foreach (string reason in new[] { "arrival", "manual", "stop", "configure", "toggle", "reset",
+    "target", "focus", "delay", "lost", "jump", "stall", "limit" })
+{
+    var keys = new FakeKeys();
+    var turn = StartCombo(keys, reason is "stall" or "limit" ? -120 : -50);
+    turn.Tick(1);
+    Check(turn.Status == "Q + D + Space 누르는 중" && keys.Events.SequenceEqual(["Q+", "D+", "Space+"]),
+        "Synthetic keys stay down together");
+    switch (reason)
+    {
+        case "arrival": turn.Observe(Frame(-2, 50), 50); break;
+        case "manual": keys.ManualInputActive = true; turn.Tick(10); break;
+        case "stop": keys.CancelRequested = true; turn.Tick(10); break;
+        case "configure": turn.Configure(new()); break;
+        case "toggle": turn.Toggle(12, 10); break;
+        case "reset": turn.Reset(); break;
+        case "target": turn.TargetChanged(10); break;
+        case "focus": keys.Active = false; turn.Tick(10); break;
+        case "delay": turn.Tick(126); break;
+        case "lost": turn.Observe(Frame(null, 10), 10); break;
+        case "jump": turn.Observe(Frame(50, 10), 10); break;
+        case "limit":
+            for (int t = 100; t <= 2500; t += 100)
+            {
+                Check(keys.Events.Count == 3, "Hold remains active until the limit");
+                turn.Observe(Frame(-120 + t / 50, t), t);
+            }
+            break;
+        case "stall":
+            for (int t = 100; t <= 300; t += 100) turn.Observe(Frame(-120, t), t);
+            break;
+    }
+    Check(keys.Events.SequenceEqual(["Q+", "D+", "Space+", "Space-", "D-", "Q-"]) &&
+        turn.History().Any(line => line.Contains("Q + D + Space 해제")), $"Release combination on {reason}");
+    if (reason == "arrival")
+    {
+        turn.Observe(Frame(50, 200), 200);
+        turn.Reset();
+        Check(keys.Events.Skip(6).SequenceEqual(["E+", "Space+", "A+", "A-", "Space-", "E-"]),
+            "Shared Space can be pressed again on the other side");
+    }
+}
+foreach (bool rollbackFails in new[] { false, true })
+{
+    var keys = new FakeKeys { FailDownKey = Key.Space };
+    if (rollbackFails) keys.FailUpKeys.Add(Key.D);
+    var turn = StartCombo(keys);
+    Check(!turn.Enabled && turn.CriticalStopReason != null &&
+        keys.Attempts.SequenceEqual(["Q+", "D+", "Space+", "D-", "Q-"]), "Rollback partial press");
+    Check(turn.CriticalStopReason!.Summary == (rollbackFails ? "D 해제 실패" : "키 입력 실패"), "Rollback status");
+    keys.FailUpKeys.Clear();
+    turn.Tick(5);
+    Check(keys.Attempts.Skip(5).SequenceEqual(rollbackFails ? new[] { "D-" } : []), "Retry failed rollback only");
+}
+{
+    var keys = new FakeKeys();
+    var turn = StartCombo(keys);
+    keys.FailUpKeys.UnionWith([Key.Space, Key.Q]);
+    turn.Toggle(12, 10);
+    Check(!turn.Enabled && turn.CriticalStopReason?.Summary == "Q + Space 해제 실패" &&
+        turn.CriticalStopReason.Detail.StartsWith("미해제 키: Q: 해제 실패, Space: 해제 실패") &&
+        keys.Events.SequenceEqual(["Q+", "D+", "Space+", "D-"]), "Continue past release failures");
+    keys.FailUpKeys.Remove(Key.Space);
+    turn.Tick(15);
+    Check(turn.CriticalStopReason?.Summary == "Q 해제 실패", "Only Q remains");
+    turn.Toggle(12, 20);
+    Check(!turn.Enabled, "Cannot re-enable while a key is stuck");
+    keys.FailUpKeys.Clear();
+    turn.Toggle(12, 150);
+    Check(turn.Enabled && keys.Attempts.Skip(6).SequenceEqual(["Space-", "Q-", "Q-", "Q-"]),
+        "Watchdog and toggle retry only pending keys");
+}
+Console.WriteLine("Multi-key holds, shared Space, safety stops, rollback and release retries passed.");
+
+static void Reject<T>(Action action) where T : Exception
+{
+    try { action(); }
+    catch (T) { return; }
+    throw new Exception($"Expected {typeof(T).Name}");
+}
+
+Check(AutoUpdater.ParseVersion("v1.0.0") == new Version(1, 0, 0) &&
+    AutoUpdater.ParseVersion("1.2.0+hash") < AutoUpdater.ParseVersion("1.10.0") &&
+    AutoUpdater.ParseVersion("v2.0.0-rc.1") == null, "Stable semantic versions");
+var digest = new string('a', 64);
+var releaseJson = $$"""
+    {"tag_name":"v99.10.0","draft":false,"prerelease":false,"html_url":"https://github.com/Dev-Mons/quest-look/releases/tag/v99.10.0",
+     "assets":[{"name":"extras.zip","browser_download_url":"https://github.com/extras.zip"},
+               {"name":"QuestLook.zip","digest":"sha256:{{digest}}","browser_download_url":"https://github.com/QuestLook.zip"},
+               {"name":"QuestLook.zip.sha256","browser_download_url":"https://github.com/QuestLook.zip.sha256"}]}
+    """;
+AppRelease? Query(int code, string body)
+{
+    using var client = new HttpClient(new LocalRelease(code, body));
+    return AutoUpdater.CheckAsync(default, client).GetAwaiter().GetResult();
+}
+var release = Query(200, releaseJson)!;
+Check(release.Hash == digest && release.Zip.AbsolutePath == "/QuestLook.zip" &&
+    release.Checksum?.AbsolutePath == "/QuestLook.zip.sha256" && release.Version == new Version(99, 10, 0),
+    "Select release assets and digest");
+Check(Query(404, "") == null && Query(200, releaseJson.Replace("draft\":false", "draft\":true")) == null &&
+    Query(200, releaseJson.Replace("prerelease\":false", "prerelease\":true")) == null, "Ignore missing and preview releases");
+Reject<HttpRequestException>(() => Query(403, ""));
+Reject<System.Text.Json.JsonException>(() => Query(200, "{"));
+foreach (var url in new[] { "http://github.com/a", "https://github.com.evil.test", "https://evilgithubusercontent.com",
+    "https://github.com@evil.test", "file:///C:/file.zip" })
+    Reject<InvalidDataException>(() => Query(200, releaseJson.Replace("https://github.com/QuestLook.zip", url)));
+AutoUpdater.Trusted("https://release-assets.githubusercontent.com/download");
+
+var fallback = releaseJson.Replace("extras.zip", "notes.txt").Replace("QuestLook.zip", "Windows.zip")
+    .Replace("Windows.zip.sha256", "Windows.sha256");
+Check(Query(200, fallback)?.Checksum?.AbsolutePath == "/Windows.sha256", "Single ZIP and alternate checksum name");
+Reject<InvalidDataException>(() => Query(200, releaseJson.Replace("QuestLook.zip", "Windows.zip")));
+Reject<InvalidDataException>(() => Query(200, releaseJson.Replace(digest, "not-hex")));
+Reject<InvalidDataException>(() => Query(200, releaseJson.Replace("github.com/Dev-Mons", "evil.test/Dev-Mons")));
+
+void Redirects(params string[] locations)
+{
+    var handler = new RedirectHandler(locations);
+    using var client = new HttpClient(handler);
+    using var output = new MemoryStream();
+    AutoUpdater.Download(client, release.Zip, output, 32, default).GetAwaiter().GetResult();
+    Check(handler.Seen.Last() == new Uri("https://objects.githubusercontent.com/final") &&
+        output.Length == 2, "Trusted absolute and relative redirects");
+}
+Redirects("https://objects.githubusercontent.com/final");
+Redirects("https://objects.githubusercontent.com/path/start", "../final");
+Reject<InvalidDataException>(() => Redirects("https://example.org/unsafe"));
+Reject<InvalidDataException>(() => Redirects("/1", "/2", "/3", "/4", "/5", "/6"));
+Console.WriteLine("Release parsing branches and HTTP redirect guards passed.");
+
+var sandbox = Directory.CreateTempSubdirectory("QuestLook-check-").FullName;
+try
+{
+    string Zip(string name)
+    {
+        var path = Path.Combine(sandbox, Path.GetRandomFileName());
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        archive.CreateEntryFromFile(Path.Combine(Environment.SystemDirectory, "hostname.exe"), name);
+        archive.CreateEntry("data/version.txt").Open().Dispose();
+        return path;
+    }
+    foreach (var bad in new[] { "../escaped", @"..\escaped", "C:/escaped", "folder/../escaped", "bad:stream" })
+    {
+        var badZip = Zip(bad);
+        using (var archive = ZipFile.Open(badZip, ZipArchiveMode.Update)) archive.CreateEntry("QuestLook.Live.exe");
+        Reject<InvalidDataException>(() => AutoUpdater.Stage(badZip, sandbox, null));
+    }
+    Check(!File.Exists(Path.Combine(sandbox, "escaped")), "Prevent traversal before writing");
+    Reject<InvalidDataException>(() => AutoUpdater.Stage(Zip("other.exe"), sandbox, null));
+    var package = Zip("QuestLook.Live.exe");
+    using (var archive = ZipFile.OpenRead(package))
+    using (var stream = archive.GetEntry("QuestLook.Live.exe")!.Open())
+    using (var output = new MemoryStream())
+    {
+        long remaining = 17;
+        Reject<InvalidDataException>(() => AutoUpdater.CopyEntry(stream, output, new byte[8], ref remaining, default));
+        Check(output.Length == 16 && remaining == 1, "Stop before writing over the actual stream budget");
+    }
+    var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(package)));
+    Reject<InvalidDataException>(() => AutoUpdater.Stage(package, sandbox, digest));
+    var temp = Directory.CreateDirectory(Path.Combine(sandbox, "work area")).FullName;
+    using var assets = new HttpClient(new LocalAssets(package, actual));
+    var stage = AutoUpdater.PrepareAsync(release with { Hash = null }, temp, default, assets).GetAwaiter().GetResult();
+    var nestedZip = Path.Combine(sandbox, "nested.zip");
+    using (var archive = ZipFile.Open(nestedZip, ZipArchiveMode.Create))
+        archive.CreateEntryFromFile(Path.Combine(stage, "QuestLook.Live.exe"), "QuestLook/QuestLook.Live.exe");
+    Check(Path.GetFileName(AutoUpdater.Stage(nestedZip, sandbox, null)) == "QuestLook", "Nested package");
+    var install = Directory.CreateDirectory(Path.Combine(sandbox, "설치 폴더 'test'")).FullName;
+    AutoUpdater.CheckInstallFolder(install);
+    var target = Path.Combine(install, "QuestLook.Live.exe");
+    File.WriteAllText(target, "old");
+    using var parent = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+    {
+        UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+        ArgumentList = { "-NoProfile", "-Command", "[Console]::ReadLine()" }
+    })!;
+    using var helper = AutoUpdater.Launch(temp, stage, install, parent.Id, redirectErrors: true);
+    Check(!helper.WaitForExit(800) && File.ReadAllText(target) == "old", "Wait for running app");
+    Directory.CreateDirectory(Path.Combine(install, "data"));
+    using (var temporaryLock = File.Open(Path.Combine(install, "data/version.txt"), FileMode.Create, FileAccess.Write, FileShare.None))
+    {
+        parent.StandardInput.Close();
+        Check(parent.WaitForExit(5000) && SpinWait.SpinUntil(() => new FileInfo(target).Length > 3, 5000),
+            "Replaced first file after parent exited");
+        Thread.Sleep(220);
+    }
+    Check(helper.WaitForExit(15000) && helper.ExitCode == 0, "Updater retries a transient lock");
+    Check(File.ReadAllBytes(target).SequenceEqual(File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "hostname.exe"))) &&
+        File.Exists(Path.Combine(install, "data/version.txt")) && !Directory.Exists(temp), "Replace files and clean staging");
+    // Reject a later destination after replacing an existing file, then restore the original.
+    var failedTemp = Directory.CreateDirectory(Path.Combine(sandbox, "rollback")).FullName;
+    var failedStage = AutoUpdater.Stage(package, failedTemp, actual);
+    install = Directory.CreateDirectory(Path.Combine(sandbox, "previous install")).FullName;
+    Directory.CreateDirectory(Path.Combine(install, "data"));
+    target = Path.Combine(install, "QuestLook.Live.exe");
+    File.WriteAllText(target, "previous");
+    File.WriteAllText(Path.Combine(failedStage, "added.txt"), "new");
+    var added = Path.Combine(install, "added.txt");
+    var locked = Path.Combine(install, "data/version.txt");
+    using (var exclusive = File.Open(locked, FileMode.Create, FileAccess.Write, FileShare.None))
+    using (var rollback = AutoUpdater.Launch(failedTemp, failedStage, install, parent.Id, redirectErrors: true))
+    {
+        Check(SpinWait.SpinUntil(() => File.Exists(added), 5000), "New file installed before locked file");
+        Check(rollback.WaitForExit(10000) && rollback.ExitCode == 1 && File.ReadAllText(target) == "previous" &&
+            !Directory.Exists(failedTemp) && !File.Exists(added), "Restore original and delete newly added file");
+    }
+    Console.WriteLine("Checksum download, transient lock retry, original restore and new file rollback passed.");
+    Console.WriteLine("Release JSON, HTTP errors, URLs, SHA-256, ZIP safety, both layouts and Windows replacement passed.");
+}
+finally
+{
+    // The restarted hostname.exe may still have its image mapped for a moment.
+    for (int attempt = 0; ; attempt++)
+    {
+        try { Directory.Delete(sandbox, true); break; }
+        catch (Exception ex) when (attempt < 40 && ex is IOException or UnauthorizedAccessException)
+        {
+            Thread.Sleep(100);
+        }
+    }
+}
+
 string file = Path.Combine(Path.GetTempPath(), $"QuestLook-{Guid.NewGuid():N}.json");
 try
 {
@@ -411,6 +680,30 @@ try
     var settings = new TurnSettings(9, Key.F6, Key.F9, Key.Left, Key.Right, 1.25m, 2.125m);
     settings.Save(file);
     Check(TurnSettings.Load(file) == settings, "Settings round trip");
+    var saved = combos with { CheckUpdatesOnStartup = false };
+    saved.Save(file);
+    var loaded = TurnSettings.Load(file);
+    Check(loaded == saved && saved.Equals(loaded) && loaded.GetHashCode() == saved.GetHashCode() &&
+        loaded != combos && loaded != (saved with { LeftExtraKeys = [Key.Space, Key.D] }), "Structural settings equality");
+    var invalidArray = saved with { LeftExtraKeys = default };
+    Check(!invalidArray.Valid && !(saved with { RightExtraKeys = default }).Valid &&
+        invalidArray == (invalidArray with { }) && invalidArray != (saved with { LeftExtraKeys = [] }),
+        "Default immutable arrays are invalid and distinct from empty arrays");
+    _ = invalidArray.GetHashCode();
+    Reject<InvalidOperationException>(() => invalidArray.Save(file));
+    Check(!loaded.CheckUpdatesOnStartup && loaded.LeftExtraKeys.SequenceEqual(combos.LeftExtraKeys) &&
+        loaded.RightExtraKeys.SequenceEqual(combos.RightExtraKeys), "Extra keys round trip");
+    File.WriteAllText(file, """
+        {"Tolerance":7,"Align":"F7","Stop":"F10","Left":"Z","Right":"X",
+         "LeftExtraKeys":["D",false,{},null,18,"D","F7","F10","Z","X","F12","Space","Bad","LeftCtrl"],
+         "RightExtraKeys":["Space","A","A"]}
+        """);
+    loaded = TurnSettings.Load(file);
+    Check(loaded.Tolerance == 7 && loaded.Left == Key.Z && loaded.Valid &&
+        loaded.LeftExtraKeys.SequenceEqual([Key.D, Key.Space]) &&
+        loaded.RightExtraKeys.SequenceEqual([Key.Space, Key.A]), "Recover individual entries");
+    File.WriteAllText(file, """{"Tolerance":7,"LeftExtraKeys":null,"RightExtraKeys":"Space"}""");
+    Check(TurnSettings.Load(file) == new TurnSettings(7), "Ignore malformed extra fields");
     foreach (string invalid in new[] { "-1", "30.001", "0.0001" })
     {
         File.WriteAllText(file, $$"""{"Tolerance":8,"ManualDelaySeconds":{{invalid}}}""");
@@ -418,6 +711,96 @@ try
     }
     File.WriteAllText(file, """{"Tolerance":9,"Align":"E","Stop":"F9"}""");
     Check(TurnSettings.Load(file) == new TurnSettings(), "Do not duplicate a turn key");
+    var many = new[] { Key.A, Key.B, Key.C, Key.D, Key.Space, Key.F1, Key.F2, Key.F3,
+        Key.NumPad1, Key.NumPad2, Key.NumPad3, Key.PageDown, Key.Home, Key.End, Key.Insert, Key.Delete };
+    new TurnSettings { LeftExtraKeys = [.. many], RightExtraKeys = [.. many] }.Save(file);
+    // Measure the real WPF settings page without showing a window or starting input hooks.
+    var layout = new Thread(() =>
+    {
+        var window = new MainWindow(file);
+        window.ShowRelease(release);
+        var main = (FrameworkElement)window.Content;
+        main.Measure(new Size(window.Width, double.PositiveInfinity));
+        main.Arrange(new Rect(main.DesiredSize));
+        main.UpdateLayout();
+        new RenderTargetBitmap(390, 1000, 96, 96, PixelFormats.Pbgra32).Render(main);
+        Check(window.UpdateBanner.ActualHeight > 0 && window.UpdateTitle.Text.Contains("99.10.0"), "New version banner");
+        window.SettingsPage.MaxHeight = 360;
+        window.SettingsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var root = (FrameworkElement)window.Content;
+        root.Measure(new Size(window.Width, double.PositiveInfinity));
+        root.Arrange(new Rect(root.DesiredSize));
+        root.UpdateLayout();
+        Check(root.ActualHeight <= 434, "Settings height excludes hidden main view");
+        var scroll = window.SettingsPage.Children.OfType<ScrollViewer>().Single();
+        Check(scroll.ScrollableHeight > 0 && scroll.ScrollableWidth == 0, "Vertical scrolling only");
+        foreach (var panel in new[] { window.LeftExtras, window.RightExtras })
+        {
+            Check(panel.Children.Count == many.Length && panel.ActualHeight > 60, "Extra buttons wrap");
+            foreach (Button chip in panel.Children)
+            {
+                Check(System.Windows.Automation.AutomationProperties.GetName(chip).EndsWith(" 삭제"), "Accessible chip name");
+                var point = chip.TranslatePoint(new Point(), panel);
+                Check(point.X >= 0 && point.X + chip.ActualWidth <= panel.ActualWidth &&
+                    point.Y + chip.ActualHeight <= panel.ActualHeight, "Extra button fits");
+            }
+        }
+        scroll.ScrollToVerticalOffset(window.LeftExtras.TranslatePoint(new Point(), (UIElement)scroll.Content).Y - 90);
+        root.UpdateLayout();
+        var bitmap = new RenderTargetBitmap((int)root.ActualWidth, (int)root.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(root);
+        scroll.ScrollToEnd();
+        root.UpdateLayout();
+        bitmap.Render(root);
+        Check(window.CheckAtStartup.IsChecked == true && window.SettingsInstall.ActualHeight > 0 &&
+            window.UpdatePanel.ActualHeight <= scroll.ViewportHeight && window.CurrentVersion.Text.Contains(AutoUpdater.Current.ToString()),
+            "Update settings visible and automatic checks on by default");
+        Check(scroll.ViewportWidth - window.UpdatePanel.ActualWidth >= 8, "Scrollbar spacing");
+        using var timedOut = new HttpClient(new TimeoutHandler());
+        window.CheckForUpdates(false, timedOut).GetAwaiter().GetResult();
+        Check(window.UpdateStatus.Text.Contains("시간이 초과") && window.CheckButton.IsEnabled, "Manual timeout in Korean");
+        window.CheckForUpdates(true, timedOut).GetAwaiter().GetResult();
+        Check(window.UpdateStatus.Text == "", "Silent startup timeout");
+        window.CheckButton.IsEnabled = false;
+        Check(window.CheckButton.Opacity < 1, "Disabled update button has visual feedback");
+        Console.WriteLine("Offscreen update banner and settings panel passed.");
+        ((Button)window.LeftExtras.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(window.LeftExtras.Children.Count == many.Length - 1 && window.RightExtras.Children.Count == many.Length,
+            "Deleting a shared extra affects one side only");
+        Console.WriteLine($"Offscreen settings passed: {many.Length} keys per side, scroll range {scroll.ScrollableHeight:F0}.");
+        window.Close();
+
+        // Run cancellation through a real dispatcher without starting game capture or network access.
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+        var closing = new MainWindow(file);
+        closing.ShowRelease(release);
+        var started = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var installTask = closing.InstallAsync(async (_, folder, token) =>
+        {
+            using var output = File.Create(Path.Combine(folder, "download.zip"));
+            started.SetResult(folder);
+            await Task.Delay(Timeout.Infinite, token);
+            throw new Exception("Download should have been cancelled");
+        });
+        Check(started.Task.Wait(3000), "Download started");
+        Check(!closing.DismissUpdateButton.IsEnabled && !closing.ChoosePointButton.IsEnabled &&
+            !closing.LogButton.IsEnabled, "Disable dismissal and modals while installing");
+        var frame = new DispatcherFrame();
+        bool closed = false;
+        closing.Closed += (_, _) => { closed = true; frame.Continue = false; };
+        var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        timeout.Tick += (_, _) => frame.Continue = false;
+        timeout.Start();
+        closing.Close();
+        Dispatcher.PushFrame(frame);
+        timeout.Stop();
+        Check(closed && installTask.IsCompletedSuccessfully && !Directory.Exists(started.Task.Result),
+            "Close waits for download cancellation and cleanup");
+        Console.WriteLine("Install modal guards and download cancellation cleanup passed.");
+    });
+    layout.SetApartmentState(ApartmentState.STA);
+    layout.Start();
+    layout.Join();
     File.WriteAllText(file, "{");
     Check(TurnSettings.Load(file) == new TurnSettings(), "Recover from damaged settings");
 }
@@ -432,15 +815,62 @@ sealed class FakeKeys : ITurnKeys
     public bool ManualInputActive { get; set; }
     public double LastManualInputAt { get; set; } = double.NegativeInfinity;
     public string? LastSendError { get; set; }
-    public bool Down(Key key) => Busy;
+    public Key FailDownKey;
+    public HashSet<Key> FailUpKeys = [];
+    public List<string> Attempts = [];
+    readonly HashSet<Key> pressed = [];
+    public Key PhysicalKey;
+    public bool Down(Key key) => Busy || key == PhysicalKey || pressed.Contains(key);
     public bool Busy { get; set; }
     public bool Focused(nint window, Target target) => Active && window == target.Handle;
     public List<string> Events = new();
     public bool Send(Key key, bool down)
     {
-        if (down && FailPress) return false;
-        if (!down && FailRelease) return false;
+        Attempts.Add($"{key}{(down ? "+" : "-")}");
+        if (down ? FailPress || key == FailDownKey : FailRelease || FailUpKeys.Contains(key)) return false;
+        if (down) pressed.Add(key);
+        else pressed.Remove(key);
         Events.Add($"{key}{(down ? "+" : "-")}");
         return true;
+    }
+}
+
+sealed class TimeoutHandler : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        Task.FromCanceled<HttpResponseMessage>(new CancellationToken(true));
+}
+
+sealed class LocalRelease(int status, string body) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        Task.FromResult(new HttpResponseMessage((System.Net.HttpStatusCode)status) { Content = new StringContent(body) });
+}
+
+sealed class LocalAssets(string package, string hash) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        Task.FromResult(new HttpResponseMessage
+        {
+            Content = request.RequestUri!.AbsolutePath.EndsWith(".sha256")
+                ? new StringContent($"{hash}  QuestLook.zip")
+                : new ByteArrayContent(File.ReadAllBytes(package))
+        });
+}
+
+sealed class RedirectHandler(string[] locations) : HttpMessageHandler
+{
+    public List<Uri> Seen { get; } = [];
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        if (request.RequestUri!.Host == "example.org" || Seen.Count > 5)
+            throw new Exception("Redirect should have been rejected before sending");
+        Seen.Add(request.RequestUri);
+        if (Seen.Count > locations.Length)
+            return Task.FromResult(new HttpResponseMessage { Content = new StringContent("ok") });
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Found)
+        {
+            Headers = { Location = new Uri(locations[Seen.Count - 1], UriKind.RelativeOrAbsolute) }
+        });
     }
 }

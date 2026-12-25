@@ -17,7 +17,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
     Sample? latest;
     nint window;
     Target? target;
-    Key held;
+    readonly List<Key> held = new();
     bool enabled;
     double nextCheck;
     int side;
@@ -53,7 +53,9 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         lock (gate)
         {
             Disable("설정 변경", Now);
-            if (settings.Left != next.Left || settings.Right != next.Right)
+            if (settings.Left != next.Left || settings.Right != next.Right ||
+                !settings.LeftExtraKeys.SequenceEqual(next.LeftExtraKeys) ||
+                !settings.RightExtraKeys.SequenceEqual(next.RightExtraKeys))
                 rates[0] = rates[1] = 0.18;
             settings = next;
         }
@@ -80,7 +82,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         {
             lock (gate)
                 return manualStatus ?? (waitingForCapture ? "캡처 지연" :
-                    !enabled || held != Key.None || (clock?.Invoke() ?? Now) < messageUntil ? message : "");
+                    !enabled || held.Count != 0 || (clock?.Invoke() ?? Now) < messageUntil ? message : "");
         }
     }
 
@@ -133,7 +135,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         {
             latest = null;
             if (!enabled) return;
-            if (held != Key.None) Release("목표 변경", now);
+            if (held.Count != 0) Release("목표 변경", now);
             if (releaseFailed) return;
             ClearTurnPrediction();
             nextCheck = now;
@@ -156,7 +158,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
 
         if (active || newActivity || missedRelease)
         {
-            bool wasTurning = held != Key.None;
+            bool wasTurning = held.Count != 0;
             if (wasTurning)
             {
                 Release("수동 입력 대기", now);
@@ -182,6 +184,9 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
             keys.ModifiersDown || keys.Down(settings.Left) || keys.Down(settings.Right) ||
             !keys.Focused(window, latest.Origin)) return;
 
+        var extras = angle < 0 ? settings.LeftExtraKeys : settings.RightExtraKeys;
+        if (extras.Any(keys.Down)) return;
+
         // Schedule from this check, never queue a burst of missed turns.
         nextCheck = now + (double)settings.IntervalSeconds * 1000;
         if (Math.Abs(angle) <= settings.Tolerance) { corrections = 0; return; }
@@ -192,15 +197,18 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         firstMotion = lastStill = 0;
         lag = 20;
         side = angle < 0 ? 0 : 1;
-        Key key = side == 0 ? settings.Left : settings.Right;
-        if (!keys.Send(key, true))
+        foreach (var key in settings.TurnKeys(side == 0))
         {
-            DisableCritical("키 입력 실패", keys.LastSendError ?? $"{TurnSettings.Label(key)} 키 입력에 실패했습니다.", now);
-            return;
+            if (!keys.Send(key, true))
+            {
+                // Disable releases only the keys successfully pressed so far.
+                DisableCritical("키 입력 실패", $"{TurnSettings.Label(key)} 누름 실패. {keys.LastSendError}", now);
+                return;
+            }
+            held.Add(key);
         }
-        held = key;
         holdFrameAt = latest.CapturedAt;
-        message = $"{TurnSettings.Label(held)} 누르는 중";
+        message = $"{TurnSettings.Combination(held)} 누르는 중";
         speed = rates[side];
         movingAtStart = now - lastDriftAt < 800;
         double away = movingAtStart ? (side == 0 ? -drift : drift) : 0;
@@ -246,10 +254,10 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
             if (PauseForManualInput(now)) return;
             if (duplicate)
             {
-                if (held != Key.None) Safe(now);
+                if (held.Count != 0) Safe(now);
                 return;
             }
-            if (!fresh && held == Key.None && sample.Hit != null && !waitingForCapture)
+            if (!fresh && held.Count == 0 && sample.Hit != null && !waitingForCapture)
             {
                 waitingForCapture = true;
                 Record("캡처 지연", now);
@@ -263,7 +271,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
             bool idlePair = false;
             // Estimate independent waypoint motion only while no key is held,
             // after any residual animation from the previous key-up.
-            if (held == Key.None && fresh && sample.CapturedAt >= releaseTime + 85 &&
+            if (held.Count == 0 && fresh && sample.CapturedAt >= releaseTime + 85 &&
                 sample.Hit?.Reading.Degrees is int bearing)
             {
                 double gap = sample.CapturedAt - idleAt;
@@ -357,7 +365,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
                 }
                 verifyMovement = false;
             }
-            if (held == Key.None) { CheckDirection(now); return; }
+            if (held.Count == 0) { CheckDirection(now); return; }
             if (sample.Origin != target || sample.Hit?.Reading.Degrees is not int angle)
             {
                 Release("화살표 놓침", now);
@@ -454,7 +462,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
             if (!enabled) return;
             if (keys.CancelRequested) { Disable("사용자 중단", now); return; }
             if (PauseForManualInput(now)) return;
-            if (held == Key.None)
+            if (held.Count == 0)
             {
                 if (!waitingForCapture && latest?.Hit != null && now - receivedAt > FrameLimit)
                 {
@@ -487,27 +495,36 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         enabled = manualWasActive = false;
         ClearTurnPrediction();
         manualStatus = null;
-        if (held != Key.None) Release(reason, now);
+        if (held.Count != 0) Release(reason, now);
         else if (wasEnabled) Report(reason, now);
     }
 
     void Release(string reason, double now, bool verify = false, string? logReason = null, bool transient = false)
     {
-        if (held == Key.None) return;
-        if (!keys.Send(held, false))
+        if (held.Count == 0) return;
+        string combination = TurnSettings.Combination(held);
+        List<string>? errors = null;
+        // Keep failed keys in press order for the next watchdog or toggle retry.
+        for (int i = held.Count - 1; i >= 0; i--)
+        {
+            var key = held[i];
+            if (keys.Send(key, false)) held.RemoveAt(i);
+            else (errors ??= []).Add($"{TurnSettings.Label(key)}: {keys.LastSendError ?? "해제 실패"}");
+        }
+        if (errors != null)
         {
             enabled = false;
             releaseFailed = true;
             manualStatus = null;
-            string summary = $"{TurnSettings.Label(held)} 해제 실패";
-            string detail = keys.LastSendError ?? $"{summary} — 해당 키를 직접 한 번 눌렀다 놓아 주세요.";
+            errors.Reverse(); // Match the press order in the summary.
+            string summary = $"{TurnSettings.Combination(held)} 해제 실패";
+            string detail = $"미해제 키: {string.Join(", ", errors)}. 해당 키를 직접 한 번씩 눌렀다 놓아 주세요.";
             criticalStop = new(summary, detail, DateTime.Now);
             Report(summary, now);
             Record($"치명 오류: {detail}", now);
             return;
         }
-        Record($"{TurnSettings.Label(held)} 해제  {now-started:F0}ms  {logReason ?? reason}", now);
-        held = default;
+        Record($"{combination} 해제  {now-started:F0}ms  {logReason ?? reason}", now);
         releaseFailed = false;
         settling = enabled;
         learnTurn = verify;
