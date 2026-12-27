@@ -94,9 +94,12 @@
                             AutomationProperties.Name="자동 정렬 켜기 또는 끄기"
                             ToolTip="클릭하여 자동 정렬을 켜거나 끕니다. WoW 창으로 돌아가면 회전합니다."/>
                     <TextBlock x:Name="TurnStatus" DockPanel.Dock="Right" Foreground="{StaticResource Soft}" FontSize="13" VerticalAlignment="Center" MaxWidth="110" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center">
-                        <Run x:Name="AlignLabel" Foreground="{StaticResource Mint}"/> 켜기/끄기　<Run x:Name="StopLabel" Foreground="{StaticResource Mint}"/> 중단
-                    </TextBlock>
+                    <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left" Margin="0,0,6,0">
+                        <TextBlock Name="ShortcutLabels" FontWeight="SemiBold" FontSize="13">
+                            <Run x:Name="AlignLabel" Foreground="{StaticResource Mint}"/> 켜기/끄기<LineBreak/>
+                            <Run x:Name="StopLabel" Foreground="{StaticResource Mint}"/> 또는 Esc 중단
+                        </TextBlock>
+                    </Viewbox>
                 </DockPanel>
                 <Border Name="UpdateBanner" Visibility="Collapsed" Background="{StaticResource Panel}" CornerRadius="8" Padding="10" Margin="0,10,0,0">
                     <StackPanel>
@@ -222,11 +225,11 @@
                     </DockPanel>
                     <WrapPanel Name="RightExtras" Margin="0,0,0,8"/>
                     <DockPanel Margin="0,0,0,8">
-                        <Button Name="AlignButton" DockPanel.Dock="Right" Width="126" Height="34" Click="ListenForKey" AutomationProperties.Name="정렬 단축키"/>
+                        <Button Name="AlignButton" DockPanel.Dock="Right" Width="172" FontSize="13" Height="34" Click="ListenForKey" AutomationProperties.Name="정렬 단축키"/>
                         <TextBlock VerticalAlignment="Center" Text="자동 정렬 켜기 / 끄기"/>
                     </DockPanel>
                     <DockPanel>
-                        <Button Name="StopButton" DockPanel.Dock="Right" Width="126" Height="34" Click="ListenForKey" AutomationProperties.Name="중단 단축키"/>
+                        <Button Name="StopButton" DockPanel.Dock="Right" Width="172" FontSize="13" Height="34" Click="ListenForKey" AutomationProperties.Name="중단 단축키"/>
                         <TextBlock VerticalAlignment="Center" Text="긴급 중단"/>
                     </DockPanel>
                     <Border Name="UpdatePanel" Background="{StaticResource Panel}" Margin="0,14,0,0" Padding="12" CornerRadius="10">

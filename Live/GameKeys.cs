@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Windows.Interop;
 using System.Windows.Input;
 using System.Windows.Threading;
 
@@ -10,6 +9,7 @@ interface ITurnKeys
 {
     bool Focused(nint window, Target target);
     bool CancelRequested { get; }
+    int CancelVersion => 0;
     bool ModifiersDown { get; }
     bool ManualInputActive { get; }
     double LastManualInputAt { get; }
@@ -54,8 +54,15 @@ sealed class GameKeys : ITurnKeys, IDisposable
     volatile bool monitoring;
     volatile string? monitorError;
     volatile string? lastSendError;
-    volatile int alignKey = KeyInterop.VirtualKeyFromKey(Key.F8);
-    volatile int stopKey = KeyInterop.VirtualKeyFromKey(Key.F12);
+    volatile TurnSettings controls = new();
+    int cancelVersion;
+    volatile int heldStop;
+    public event Action? StopPressed;
+    public event Action<nint, int>? AlignPressed;
+    public int CancelVersion => Volatile.Read(ref cancelVersion);
+    public bool CancelRequested => Held(0x1B) || (Held(heldStop) && PhysicalModifiers == controls.StopModifiers);
+    public void SetControlKeys(TurnSettings settings) => controls = settings;
+
     double lastManualInputAt = double.NegativeInfinity;
 
     public GameKeys()
@@ -89,11 +96,17 @@ sealed class GameKeys : ITurnKeys, IDisposable
             if (mouse == 0) throw new System.ComponentModel.Win32Exception();
             double now = TurnController.Now;
             for (int vk = 1; vk < physicalDownAt.Length; vk++)
-                if (vk != alignKey && vk != stopKey && Down(vk))
+                if (vk is not (0x10 or 0x11 or 0x12) && Down(vk))
                     Volatile.Write(ref physicalDownAt[vk], now);
             monitorError = null;
+            // Recover missed releases even while OFF, when the controller
+            // does not poll manual input. Keep state changes on the hook pump.
+            var recovery = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(75) };
+            recovery.Tick += (_, _) => RecoverMissedReleases();
+            recovery.Start();
             monitoring = true;
             Dispatcher.Run();
+            recovery.Stop();
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
@@ -111,19 +124,65 @@ sealed class GameKeys : ITurnKeys, IDisposable
         }
     }
 
-    // Both callbacks run on the input pump. Leave foreground checks and
-    // GetAsyncKeyState reconciliation to the consumer.
+    // Both callbacks run on the input pump. Never resolve processes or send keys here.
     nint KeyboardInput(int code, nint message, nint data)
     {
         if (code == 0)
         {
             int vk = Marshal.ReadInt32(data); // KBDLLHOOKSTRUCT.vkCode
             int flags = Marshal.ReadInt32(data, 8);
-            if ((uint)vk < 256 && vk != alignKey && vk != stopKey &&
-                (flags & 0x10) == 0 && (nuint)Marshal.ReadIntPtr(data, 16) != InputTag)
-                RecordPhysical(vk, (flags & 0x80) == 0);
+            ProcessKeyboard(vk, flags, (nuint)Marshal.ReadIntPtr(data, 16));
         }
         return CallNextHookEx(0, code, message, data);
+    }
+
+    // Positive timestamps are manual input. Negative ones track a matched
+    // shortcut until key-up, including repeats after its modifiers change.
+    bool Held(int vk) => Volatile.Read(ref physicalDownAt[vk]) != 0;
+    static readonly int[] ModifierVks = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
+
+    ModifierKeys PhysicalModifiers =>
+        (Held(0xA0) || Held(0xA1) ? ModifierKeys.Shift : 0) |
+        (Held(0xA2) || Held(0xA3) ? ModifierKeys.Control : 0) |
+        (Held(0xA4) || Held(0xA5) ? ModifierKeys.Alt : 0) |
+        (Held(0x5B) || Held(0x5C) ? ModifierKeys.Windows : 0);
+
+    internal void ProcessKeyboard(int vk, int flags, nuint tag)
+    {
+        if (vk is <= 0 or >= 256 || (flags & 0x10) != 0 || tag == InputTag) return;
+        bool down = (flags & 0x80) == 0;
+        double previous = Volatile.Read(ref physicalDownAt[vk]);
+        if (!down || previous != 0)
+        {
+            if (!down && vk == heldStop) heldStop = 0;
+            if (previous < 0) Volatile.Write(ref physicalDownAt[vk], down ? -TurnController.Now : 0);
+            else if (previous > 0) RecordPhysical(vk, down);
+            return;
+        }
+
+        var binding = controls;
+        var modifiers = PhysicalModifiers;
+        bool stop = vk == 0x1B || (vk == KeyInterop.VirtualKeyFromKey(binding.Stop) && modifiers == binding.StopModifiers);
+        bool align = vk == KeyInterop.VirtualKeyFromKey(binding.Align) && modifiers == binding.AlignModifiers;
+        if (!stop && !align)
+        {
+            RecordPhysical(vk, true);
+            return;
+        }
+
+        double stamp = -TurnController.Now;
+        Volatile.Write(ref physicalDownAt[vk], stamp);
+        if (stop)
+        {
+            if (vk != 0x1B) heldStop = vk;
+            // The watchdog and capture thread also see taps completed between ticks.
+            Interlocked.Increment(ref cancelVersion);
+            StopPressed?.Invoke();
+            return;
+        }
+        foreach (int modifier in ModifierVks)
+            if (Held(modifier)) Volatile.Write(ref physicalDownAt[modifier], stamp);
+        AlignPressed?.Invoke(GetForegroundWindow(), CancelVersion);
     }
 
     nint MouseInput(int code, nint message, nint data)
@@ -164,21 +223,25 @@ sealed class GameKeys : ITurnKeys, IDisposable
     {
         get
         {
-            double now = TurnController.Now;
-            bool active = false;
             for (int vk = 1; vk < physicalDownAt.Length; vk++)
-            {
-                double since = Volatile.Read(ref physicalDownAt[vk]);
-                if (since == 0 || vk == alignKey || vk == stopKey) continue;
-                // Recover missed ups, for example across a secure desktop switch.
-                // Give physical keyboard repeat time to refresh a key whose
-                // async state was cleared by a synthetic turn release.
-                double grace = vk <= XMouse2 ? 75 : 1250;
-                if (now - since < grace || Down(vk)) active = true;
-                else if (Interlocked.CompareExchange(ref physicalDownAt[vk], 0, since) != since)
-                    active |= Volatile.Read(ref physicalDownAt[vk]) != 0;
-            }
-            return active;
+                if (Volatile.Read(ref physicalDownAt[vk]) > 0) return true;
+            return false;
+        }
+    }
+
+    void RecoverMissedReleases()
+    {
+        double now = TurnController.Now;
+        for (int vk = 1; vk < physicalDownAt.Length; vk++)
+        {
+            double since = physicalDownAt[vk];
+            if (since == 0) continue;
+            // Allow keyboard repeats to refresh keys whose async state was
+            // cleared by a synthetic turn release.
+            double grace = vk <= XMouse2 ? 75 : 1250;
+            if (now - Math.Abs(since) < grace || Down(vk)) continue;
+            if (vk == heldStop) heldStop = 0;
+            Volatile.Write(ref physicalDownAt[vk], 0);
         }
     }
 
@@ -214,16 +277,8 @@ sealed class GameKeys : ITurnKeys, IDisposable
         (target.Manual ? GetAncestor(WindowFromPoint(new(target.X, target.Y)), 2) : target.Handle) == window;
 
     internal static bool Down(int vk) => GetAsyncKeyState(vk) < 0;
-    public void SetControlKeys(Key align, Key stop)
-    {
-        alignKey = KeyInterop.VirtualKeyFromKey(align);
-        stopKey = KeyInterop.VirtualKeyFromKey(stop);
-        Volatile.Write(ref physicalDownAt[alignKey], 0);
-        Volatile.Write(ref physicalDownAt[stopKey], 0);
-    }
-    public bool CancelRequested => Down(stopKey);
-    public bool ModifiersDown => Down(0x10) || Down(0x11) || Down(0x12)
-        || Down(0x5B) || Down(0x5C);
+    public bool ModifiersDown => PhysicalModifiers != ModifierKeys.None ||
+        Down(0x10) || Down(0x11) || Down(0x12) || Down(0x5B) || Down(0x5C);
     public bool Down(Key key) => Down(KeyInterop.VirtualKeyFromKey(key));
 
     public bool Send(Key key, bool down)
@@ -254,88 +309,5 @@ sealed class GameKeys : ITurnKeys, IDisposable
             : new System.ComponentModel.Win32Exception(err).Message;
         lastSendError = $"SendInput 실패 ({TurnSettings.Label(key)} {(down ? "누름" : "해제")}, Win32={err}: {hint})";
         return false;
-    }
-}
-
-// Reserve the alignment key only in game. MOD_NOREPEAT ignores keyboard repeat.
-sealed class GameHotkey : IDisposable
-{
-    const int Id = 0x514C;
-    [DllImport("user32", SetLastError = true)] static extern bool RegisterHotKey(nint window, int id, uint modifiers, uint key);
-    [DllImport("user32")] static extern bool UnregisterHotKey(nint window, int id);
-    readonly HwndSource source;
-    readonly Action<nint> trigger;
-    bool registered;
-    nint window;
-    nint lastForeground;
-    double retryAt;
-    bool wasAligning, refreshAfterRelease;
-    uint virtualKey = (uint)KeyInterop.VirtualKeyFromKey(Key.F8);
-    public bool Conflict { get; private set; }
-    public bool InGame => window != 0;
-
-    public GameHotkey(HwndSource source, Action<nint> trigger)
-    {
-        this.source = source;
-        this.trigger = trigger;
-        source.AddHook(Receive);
-    }
-
-    public void SetKey(Key key)
-    {
-        Update(false);
-        virtualKey = (uint)KeyInterop.VirtualKeyFromKey(key);
-    }
-
-    public bool Available(Key key)
-    {
-        // Settings are edited with the normal registration suspended.
-        if (!RegisterHotKey(source.Handle, Id + 1, 0x4000, (uint)KeyInterop.VirtualKeyFromKey(key)))
-            return false;
-        UnregisterHotKey(source.Handle, Id + 1);
-        return true;
-    }
-
-    public void Update(bool enabled, bool aligning = false)
-    {
-        // Re-arm once after OFF, even when the foreground HWND hasn't changed.
-        // Don't register again while the toggle key is still physically down.
-        if (wasAligning && !aligning) refreshAfterRelease = true;
-        wasAligning = aligning;
-        if (refreshAfterRelease && (!enabled || !GameKeys.Down((int)virtualKey)))
-        {
-            refreshAfterRelease = false;
-            if (registered) UnregisterHotKey(source.Handle, Id);
-            registered = false;
-            lastForeground = window = 0;
-            Conflict = false;
-        }
-        var foreground = enabled ? GameKeys.GetForegroundWindow() : 0;
-        double now = TurnController.Now;
-        if (foreground == lastForeground && (foreground == 0 || registered || now < retryAt)) return;
-        lastForeground = foreground;
-        retryAt = now + 250;
-        var next = foreground == 0 ? 0 : GameKeys.ForegroundGame();
-        if (next == window && (registered || next == 0)) return;
-        if (registered) UnregisterHotKey(source.Handle, Id);
-        window = next;
-        registered = window != 0 && RegisterHotKey(source.Handle, Id, 0x4000, virtualKey);
-        Conflict = window != 0 && !registered;
-    }
-
-    nint Receive(nint hwnd, int message, nint id, nint data, ref bool handled)
-    {
-        if (message == 0x0312 && id == Id && registered && ((long)data >> 16 & 0xFFFF) == virtualKey)
-        {
-            handled = true;
-            if (window == GameKeys.ForegroundGame()) trigger(window);
-        }
-        return 0;
-    }
-
-    public void Dispose()
-    {
-        Update(false);
-        source.RemoveHook(Receive);
     }
 }

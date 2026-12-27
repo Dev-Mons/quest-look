@@ -16,7 +16,20 @@ public partial class MainWindow : Window
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(32) };
     readonly GameKeys keys = new();
     readonly TurnController turn;
-    GameHotkey? hotkey;
+    nint lastForeground;
+    bool inGame;
+
+    bool GameActive()
+    {
+        nint foreground = GameKeys.GetForegroundWindow();
+        if (foreground != lastForeground)
+        {
+            lastForeground = foreground;
+            inGame = foreground != 0 && GameKeys.ForegroundGame() == foreground;
+        }
+        return inGame;
+    }
+
     System.Threading.Timer? watchdog;
     ReleaseTimer? releaseTimer;
     Target? selected;
@@ -78,13 +91,11 @@ public partial class MainWindow : Window
             }
             bool enabled = turn.Enabled;
             bool available = capture != null && !editing && keys.Monitoring;
-            hotkey?.Update(available, enabled);
             ToggleState.IsEnabled = available;
             var critical = turn.CriticalStopReason;
             string? monitorError = !keys.Monitoring ? keys.MonitorError : null;
             string action = !keys.Monitoring ? "수동 입력 감지 불가" :
-                hotkey?.Conflict == true ? $"{AlignLabel.Text} 사용 중" :
-                enabled && hotkey?.InGame == false ? "게임 창 대기" : turn.Status;
+                enabled && !GameActive() ? "게임 창 대기" : turn.Status;
             string state = action.EndsWith(" 누르는 중") ? action[..^" 누르는 중".Length] :
                 action == "정렬 확인 중" ? "정렬 중" :
                 action.Length > 0 ? action : paused ? "인식 정지" :
@@ -98,7 +109,7 @@ public partial class MainWindow : Window
                 "캡처 지연" => "회전을 멈췄습니다. 새 화면이 도착하면 자동으로 재개합니다.",
                 "게임 창 대기" => "캡처 중인 WoW 창을 활성화하세요.",
                 "정렬 중단" => "OFF 버튼이나 게임 내 정렬 단축키로 다시 켤 수 있습니다.",
-                "사용자 중단" => $"{StopLabel.Text} 중단 키로 꺼졌습니다. OFF 버튼이나 정렬 단축키로 다시 켤 수 있습니다.",
+                "사용자 중단" => "Esc 또는 긴급 중단 키로 꺼졌습니다. OFF 버튼이나 정렬 단축키로 다시 켤 수 있습니다.",
                 "정면 유지" => "화살표가 허용 각도 안에 있습니다. 길이 막히면 직접 이동하세요.",
                 "키 입력 실패" or "캡처 치명 오류" or "내부 처리 오류" or "감시 처리 오류" =>
                     "위 오류 사유를 확인하고 해결한 뒤 OFF 버튼으로 다시 켜세요.",
@@ -147,10 +158,14 @@ public partial class MainWindow : Window
         };
         SourceInitialized += (_, _) =>
         {
+            keys.AlignPressed += (foreground, version) => Dispatcher.BeginInvoke(() =>
+            {
+                if (foreground != 0 && capture != null && !editing && keys.Monitoring &&
+                    GameKeys.ForegroundGame() == foreground)
+                    turn.Toggle(foreground, TurnController.Now, version);
+            });
+            keys.StopPressed += () => ThreadPool.QueueUserWorkItem(_ => turn.CancelIfRequested());
             keys.StartMonitoring();
-            hotkey = new GameHotkey(HwndSource.FromHwnd(new WindowInteropHelper(this).Handle),
-                game => turn.Toggle(game, TurnController.Now));
-            hotkey.SetKey(settings.Align);
             releaseTimer = new(turn);
             watchdog = new System.Threading.Timer(_ => WatchdogTick());
             watchdog.Change(5, Timeout.Infinite);
@@ -185,7 +200,6 @@ public partial class MainWindow : Window
             timer.Stop();
             Stop();
             releaseTimer?.Dispose();
-            hotkey?.Dispose();
             Interlocked.Exchange(ref watchdog, null)?.Dispose();
             turn.Reset(); // Retry any failed releases after stopping the watchdog.
             keys.Dispose();
@@ -267,7 +281,7 @@ public partial class MainWindow : Window
             var stage = await Task.Run(() => prepare(release, temp, token), token);
             token.ThrowIfCancellationRequested();
             resumeCapture = capture != null;
-            Stop(); // Cancels capture, unregisters the hotkey and calls turn.Reset().
+            Stop(); // Cancels capture, calls turn.Reset().
             if (turn.Status.EndsWith("해제 실패"))
                 throw new InvalidOperationException("회전 키 해제에 실패했습니다. 키를 직접 눌렀다 놓아 주세요.");
             using var helper = AutoUpdater.Launch(temp, stage, install, Environment.ProcessId);
@@ -350,7 +364,6 @@ public partial class MainWindow : Window
 
     void Stop()
     {
-        hotkey?.Update(false);
         var run = capture;
         capture = null;
         run?.Cancellation.Cancel();

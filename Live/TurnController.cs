@@ -19,6 +19,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
     Target? target;
     readonly List<Key> held = new();
     bool enabled;
+    int cancelVersion;
     double nextCheck;
     int side;
     double started, lastProgress, deadline, releaseTime, messageUntil;
@@ -93,10 +94,13 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         Record(text, now);
     }
 
-    public void Toggle(nint game, double now)
+    public void Toggle(nint game, double now, int? pressedAtVersion = null)
     {
         lock (gate)
         {
+            int version = keys.CancelVersion;
+            if (pressedAtVersion != null && pressedAtVersion != version) return;
+            if (enabled && cancelVersion != version) Disable("사용자 중단", now);
             if (enabled) { Disable("정렬 중단", now); return; }
             if (releaseFailed)
             {
@@ -105,6 +109,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
             }
             if (game == 0) { Report("게임 창 대기", now); return; }
             if (keys.CancelRequested) { Report("중단 키 확인", now); return; }
+            cancelVersion = version;
             window = game;
             enabled = true;
             criticalStop = null;
@@ -250,7 +255,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
                 if (fresh) receivedAt = now;
             }
             if (!enabled || releaseFailed) return;
-            if (keys.CancelRequested) { Disable("사용자 중단", now); return; }
+            if (keys.CancelRequested || keys.CancelVersion != cancelVersion) { Disable("사용자 중단", now); return; }
             if (PauseForManualInput(now)) return;
             if (duplicate)
             {
@@ -453,6 +458,12 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         return false;
     }
 
+    public void CancelIfRequested()
+    {
+        lock (gate)
+            if (enabled && keys.CancelVersion != cancelVersion) Disable("사용자 중단", Now);
+    }
+
     // Runs independently of frame arrival, including when capture or the UI stalls.
     public void Tick(double now)
     {
@@ -460,7 +471,7 @@ sealed class TurnController(ITurnKeys keys, Func<double>? clock = null)
         {
             if (releaseFailed) { Release("키 해제됨", now); return; }
             if (!enabled) return;
-            if (keys.CancelRequested) { Disable("사용자 중단", now); return; }
+            if (keys.CancelRequested || keys.CancelVersion != cancelVersion) { Disable("사용자 중단", now); return; }
             if (PauseForManualInput(now)) return;
             if (held.Count == 0)
             {

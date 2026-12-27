@@ -671,12 +671,130 @@ finally
     }
 }
 
+const ModifierKeys ctrl = ModifierKeys.Control, shift = ModifierKeys.Shift, alt = ModifierKeys.Alt;
+{
+    using var input = new GameKeys();
+    void Press(Key key, int flags = 0, nuint tag = 0) => input.ProcessKeyboard(KeyInterop.VirtualKeyFromKey(key), flags, tag);
+    void Up(Key key) => Press(key, 0x80);
+    int toggles = 0, stops = 0;
+    input.AlignPressed += (_, _) => toggles++;
+    input.StopPressed += () => stops++;
+    input.SetControlKeys(new(Align: Key.F));
+    Press(Key.F, 0x10);
+    Press(Key.F, 0, 0x514C4956);
+    Press(Key.Escape, 0x10);
+    Press(Key.Q, 0, 0x514C4956);
+    Check(toggles == 0 && stops == 0 && double.IsNegativeInfinity(input.LastManualInputAt) &&
+        !input.ManualInputActive, "Ignore injected and tagged input");
+    Press(Key.F);
+    Press(Key.F);
+    Up(Key.F);
+    Check(toggles == 1 && !input.ManualInputActive, "F only fires on first down");
+    Press(Key.LeftCtrl);
+    Press(Key.F);
+    Up(Key.LeftCtrl);
+    Press(Key.F);
+    Check(toggles == 1 && input.ManualInputActive, "Ctrl+F remains manual through repeats");
+    Up(Key.F);
+    var chords = new TurnSettings(Align: Key.F, ManualDelaySeconds: 3)
+        { AlignModifiers = ctrl, StopModifiers = ctrl | shift };
+    input.SetControlKeys(chords);
+    var sink = new PhysicalTestKeys(input);
+    var turn = new TurnController(sink);
+    turn.Configure(chords);
+    input.AlignPressed += (_, version) => turn.Toggle(12, TurnController.Now, version);
+    Press(Key.RightCtrl);
+    Press(Key.F);
+    double before = input.LastManualInputAt;
+    double now = TurnController.Now;
+    turn.Observe(Frame(-60, now), now);
+    Check(turn.Enabled && input.ModifiersDown && !input.ManualInputActive && sink.Events.Count == 0,
+        "Guard Ctrl+Q until Ctrl release");
+    Up(Key.RightCtrl);
+    Press(Key.F);
+    turn.Observe(Frame(-60, now + 10), now + 10);
+    Up(Key.F);
+    Check(input.LastManualInputAt == before && sink.Events.SequenceEqual(["Q+"]),
+        "Resume on the very next frame without manual delay");
+    Press(Key.Escape);
+    Up(Key.Escape);
+    turn.Tick(now + 11);
+    Check(!turn.Enabled && turn.Status == "사용자 중단" && sink.Events.Last() == "Q-", "Esc between ticks releases Q");
+    int stale = input.CancelVersion;
+    Press(Key.Escape);
+    Press(Key.Escape);
+    Check(input.CancelRequested && stops == 2, "Esc held without repeats");
+    Up(Key.Escape);
+    turn.Toggle(12, now + 12, stale);
+    Check(!turn.Enabled, "Esc invalidates queued toggle");
+    turn.Toggle(12, now + 13);
+    turn.CancelIfRequested();
+    Check(turn.Enabled, "Esc while off and delayed cancellation do not block restart");
+    Press(Key.LeftCtrl);
+    Press(Key.RightShift);
+    Press(Key.F12);
+    Check(input.CancelRequested, "Stop chord held");
+    Up(Key.RightShift);
+    Check(!input.CancelRequested, "Stop chord no longer held once Shift is released");
+    Up(Key.F12);
+    Up(Key.LeftCtrl);
+    turn.CancelIfRequested();
+    Check(!input.CancelRequested && !turn.Enabled && turn.Status == "사용자 중단" && stops == 3,
+        "Ctrl+Shift+F12 tap cancels without watchdog");
+    Press(Key.W);
+    Press(Key.LeftCtrl);
+    Press(Key.F);
+    Up(Key.LeftCtrl);
+    Up(Key.F);
+    turn.Tick(TurnController.Now);
+    Check(turn.Enabled && turn.Status == "수동 입력 중", "W survives shortcut suppression");
+    Up(Key.W);
+    turn.Tick(TurnController.Now + 100);
+    Check(turn.Status == "수동 입력 대기", "W release preserves manual delay");
+    input.SetControlKeys(new(Align: Key.F, Stop: Key.F) { StopModifiers = shift });
+    Press(Key.LeftShift);
+    Press(Key.F);
+    Check(input.CancelRequested && stops == 4, "Shift+F distinct from F");
+    Up(Key.F);
+    Up(Key.LeftShift);
+    input.SetControlKeys(new(Align: Key.F12, Stop: Key.F) { AlignModifiers = alt });
+    int initialToggles = toggles;
+    Press(Key.LWin);
+    Press(Key.F);
+    Check(!input.CancelRequested && input.ManualInputActive, "Win+F does not count as bare Stop");
+    Up(Key.F);
+    Up(Key.LWin);
+    Press(Key.LeftAlt);
+    Press(Key.F12, 0x20);
+    Up(Key.F12);
+    Up(Key.LeftAlt);
+    Check(toggles == initialToggles + 1, "Alt+F12 with LLKHF_ALTDOWN");
+    Console.WriteLine("Passive shortcuts, manual delay and independent cancellation passed.");
+}
+
 string file = Path.Combine(Path.GetTempPath(), $"QuestLook-{Guid.NewGuid():N}.json");
 try
 {
     File.WriteAllText(file, """{"Tolerance":8,"Align":"F7","Stop":"F10"}""");
     Check(TurnSettings.Load(file) == new TurnSettings(8, Key.F7, Key.F10), "Upgrade previous settings");
     Check(TurnSettings.Load(file).ManualDelaySeconds == 1, "Default manual delay for old settings");
+    var shared = new TurnSettings(8, Key.Q, Key.Q) { AlignModifiers = ctrl, StopModifiers = shift };
+    Check(shared.Valid && !(shared with { AlignModifiers = shift }).Valid &&
+        !(shared with { AlignModifiers = 0 }).Valid && !(shared with { StopModifiers = 0 }).Valid &&
+        (shared with { Align = Key.F12 }).Valid && !(shared with { Left = Key.F12 }).Valid,
+        "Compare complete chords and reserve bare turn keys");
+    var extra = shared with { Stop = Key.Space, RightExtraKeys = [Key.Space] };
+    Check(extra.Valid && !(extra with { StopModifiers = 0 }).Valid, "Modified shortcut shares extra key");
+    extra.Save(file);
+    Check(TurnSettings.Load(file) == extra && extra != (extra with { AlignModifiers = alt }),
+        "Modifier equality and extra round trip");
+    foreach (var invalid in new[] { "Windows", "Unknown", "Control, Windows", "42" })
+    {
+        File.WriteAllText(file, $$"""{"Tolerance":8,"StopModifiers":"{{invalid}}"}""");
+        Check(TurnSettings.Load(file) == new TurnSettings(), $"Reject {invalid}");
+    }
+    Check(!TurnSettings.AllowedControl(Key.F4, alt) && !TurnSettings.AllowedControl(Key.Delete, ctrl | alt)
+        && !TurnSettings.AllowedControl(Key.Space, alt), "Reject reserved system shortcuts");
     var settings = new TurnSettings(9, Key.F6, Key.F9, Key.Left, Key.Right, 1.25m, 2.125m);
     settings.Save(file);
     Check(TurnSettings.Load(file) == settings, "Settings round trip");
@@ -713,10 +831,80 @@ try
     Check(TurnSettings.Load(file) == new TurnSettings(), "Do not duplicate a turn key");
     var many = new[] { Key.A, Key.B, Key.C, Key.D, Key.Space, Key.F1, Key.F2, Key.F3,
         Key.NumPad1, Key.NumPad2, Key.NumPad3, Key.PageDown, Key.Home, Key.End, Key.Insert, Key.Delete };
-    new TurnSettings { LeftExtraKeys = [.. many], RightExtraKeys = [.. many] }.Save(file);
+    var longKeys = new TurnSettings(Align: Key.PageDown, Stop: Key.PageUp)
+    {
+        AlignModifiers = ctrl | shift | alt, StopModifiers = ctrl | shift | alt,
+        LeftExtraKeys = [.. many], RightExtraKeys = [.. many]
+    };
+    longKeys.Save(file);
+    Check(TurnSettings.Load(file) == longKeys, "Multi-modifier JSON round trip");
     // Measure the real WPF settings page without showing a window or starting input hooks.
     var layout = new Thread(() =>
     {
+        var preview = new MainWindow(file);
+        var view = (FrameworkElement)preview.Content;
+        void Snapshot(string name)
+        {
+            view.Measure(new Size(preview.Width, double.PositiveInfinity));
+            view.Arrange(new Rect(0, 0, preview.Width, view.DesiredSize.Height));
+            view.UpdateLayout();
+            var image = new RenderTargetBitmap((int)preview.Width, (int)Math.Ceiling(view.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+            var background = new DrawingVisual();
+            using (var dc = background.RenderOpen()) dc.DrawRectangle(preview.Background, null, new Rect(view.RenderSize));
+            image.Render(background);
+            image.Render(view);
+            if (Environment.GetEnvironmentVariable("QUESTLOOK_SNAPSHOTS") is not { Length: > 0 } folder) return;
+            Directory.CreateDirectory(folder);
+            using var output = File.Create(Path.Combine(folder, name + ".png"));
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(image));
+            png.Save(output);
+        }
+        preview.TurnStatus.Text = "수동 입력 대기";
+        Snapshot("shortcuts-main");
+        var labels = preview.ShortcutLabels;
+        var bounds = labels.TransformToAncestor(preview.TurnBindings).TransformBounds(new Rect(labels.RenderSize));
+        Check(preview.AlignLabel.Text == "Ctrl+Shift+Alt+PgDn" && preview.StopLabel.Text == "Ctrl+Shift+Alt+PgUp" &&
+            bounds.Width > 150 && bounds.Right <= preview.TurnStatus.TranslatePoint(new Point(), preview.TurnBindings).X &&
+            bounds.Bottom <= preview.TurnBindings.ActualHeight, "Long shortcuts fit next to status");
+        static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click(preview.SettingsButton);
+        preview.SettingsPage.MaxHeight = 1600;
+        Snapshot("shortcuts-settings");
+        foreach (Button button in new[] { preview.AlignButton, preview.StopButton })
+        {
+            var text = new TextBlock { Text = (string)button.Content, FontSize = button.FontSize,
+                FontFamily = button.FontFamily, FontWeight = button.FontWeight };
+            text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Check(text.DesiredSize.Width <= button.ActualWidth && text.DesiredSize.Height <= button.ActualHeight &&
+                button.TranslatePoint(new Point(), view).X + button.ActualWidth <= view.ActualWidth, "Shortcut button fits");
+        }
+        foreach (var (key, mods, expected) in new[] { (Key.F, ctrl, "Ctrl+F"), (Key.F8, shift, "Shift+F8"),
+            (Key.F1, alt, "Alt+F1"), (Key.F, ctrl | shift, "Ctrl+Shift+F") })
+        {
+            Click(preview.AlignButton);
+            string hint = preview.Validation.Text;
+            Check(preview.ReadShortcut(Key.LeftCtrl, ctrl) && preview.Validation.Text == hint &&
+                !preview.SaveButton.IsEnabled, "Modifier alone keeps listening");
+            bool handled = mods == alt ? preview.ReadShortcut(Key.System, mods, systemKey: key)
+                : key == Key.F ? preview.ReadShortcut(Key.ImeProcessed, mods, imeProcessedKey: key)
+                : preview.ReadShortcut(key, mods);
+            Check(handled && (string)preview.AlignButton.Content == expected &&
+                preview.SaveButton.IsEnabled, expected);
+        }
+        Click(preview.StopButton);
+        Check(!preview.ReadShortcut(Key.System, alt, systemKey: Key.F4) && !preview.SaveButton.IsEnabled, "Pass Alt+F4");
+        Check(preview.ReadShortcut(Key.F12, alt) && (string)preview.StopButton.Content == "Alt+F12", "Stop binding");
+        Click(preview.LeftButton);
+        preview.ReadShortcut(Key.F, ctrl);
+        Check(!preview.SaveButton.IsEnabled, "No modifiers on rotation");
+        preview.ReadShortcut(Key.Escape, 0);
+        Check(preview.SaveButton.IsEnabled && preview.SettingsPage.Visibility == Visibility.Visible, "Esc cancels capture");
+        preview.ReadShortcut(Key.Escape, 0);
+        Check(preview.SettingsPage.Visibility == Visibility.Collapsed, "Esc closes settings");
+        preview.Close();
+        Console.WriteLine("Shortcut capture and long-label rendering passed.");
+
         var window = new MainWindow(file);
         window.ShowRelease(release);
         var main = (FrameworkElement)window.Content;
@@ -806,6 +994,24 @@ try
 }
 finally { File.Delete(file); }
 Console.WriteLine("Tolerance boundaries and settings recovery passed.");
+
+// Exercise the real hook state and controller with a fake foreground window and output sink.
+sealed class PhysicalTestKeys(GameKeys input) : ITurnKeys
+{
+    public List<string> Events { get; } = [];
+    public bool CancelRequested => input.CancelRequested;
+    public int CancelVersion => input.CancelVersion;
+    public bool ModifiersDown => input.ModifiersDown;
+    public bool ManualInputActive => input.ManualInputActive;
+    public double LastManualInputAt => input.LastManualInputAt;
+    public bool Focused(nint window, Target target) => window == target.Handle;
+    public bool Down(Key key) => false;
+    public bool Send(Key key, bool down)
+    {
+        Events.Add($"{key}{(down ? "+" : "-")}");
+        return true;
+    }
+}
 
 sealed class FakeKeys : ITurnKeys
 {

@@ -65,6 +65,12 @@ static class Scenarios
         Send(Key.F8,false);
         lab.Step(1800);
         Check(Aligned(sim), "F8 recovery");
+        Send(Key.Escape,true);
+        Send(Key.Escape,false);
+        Check(!sim.Enabled && sim.Status == "사용자 중단", "Esc independent stop");
+        Send(Key.F8,true);
+        Send(Key.F8,false);
+        Check(sim.Enabled, "F8 after Esc");
         lab.Speed.Value = 120;
         foreach (int interval in new[]{220, 250, 120, 330, 99, 165})
         {
@@ -95,7 +101,7 @@ static class Scenarios
         Check(Aligned(sim), "Align after repeated clicks during automatic motion");
         log.WriteLine($"Moving target, repeated clicks, {sim.Events.Count/2} automatic inputs and final alignment passed.");
         lab.Close();
-        log.WriteLine("Simulator HWND Q/E, F8, manual override, F12 and re-enable passed.");
+        log.WriteLine("Simulator HWND Q/E, F8, manual override, F12, Esc and re-enable passed.");
 
         foreach (int speed in new[]{45,180,720})
         foreach (string fault in new[]{"freeze","off","focus","lost","late","swing"})

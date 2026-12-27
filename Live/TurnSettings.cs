@@ -15,8 +15,11 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
     public ImmutableArray<Key> LeftExtraKeys { get; init; } = [];
     public ImmutableArray<Key> RightExtraKeys { get; init; } = [];
 
-    (int, Key, Key, Key, Key, decimal, decimal, bool) Values =>
-        (Tolerance, Align, Stop, Left, Right, IntervalSeconds, ManualDelaySeconds, CheckUpdatesOnStartup);
+    public ModifierKeys AlignModifiers { get; init; }
+    public ModifierKeys StopModifiers { get; init; }
+
+    (int, Key, Key, Key, Key, decimal, decimal, bool, ModifierKeys, ModifierKeys) Values =>
+        (Tolerance, Align, Stop, Left, Right, IntervalSeconds, ManualDelaySeconds, CheckUpdatesOnStartup, AlignModifiers, StopModifiers);
 
     static bool SameKeys(ImmutableArray<Key> a, ImmutableArray<Key> b) =>
         a.IsDefault == b.IsDefault && a.AsSpan().SequenceEqual(b.AsSpan());
@@ -43,10 +46,12 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
     static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
-        Converters = { new JsonStringEnumConverter<Key>(allowIntegerValues: false) }
+        Converters = { new JsonStringEnumConverter<Key>(allowIntegerValues: false),
+            new JsonStringEnumConverter<ModifierKeys>(allowIntegerValues: false) }
     };
 
-    public bool Reserved(Key key) => key == Align || key == Stop || key == Left || key == Right;
+    bool ControlUses(Key key) => (key == Align && AlignModifiers == 0) || (key == Stop && StopModifiers == 0);
+    public bool Reserved(Key key) => ControlUses(key) || key == Left || key == Right;
     bool AllowedExtra(Key key) => Allowed(key, false) && !Reserved(key);
     bool ValidExtras(ImmutableArray<Key> keys) => !keys.IsDefault && keys.All(AllowedExtra)
         && keys.Distinct().Count() == keys.Length;
@@ -54,9 +59,23 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
     public IEnumerable<Key> TurnKeys(bool left) => left ? LeftExtraKeys.Prepend(Left) : RightExtraKeys.Prepend(Right);
     public static string Combination(IEnumerable<Key> keys) => string.Join(" + ", keys.Select(Label));
 
-    public static bool Allowed(Key key, bool stop) => key switch
+    public static bool AllowedControl(Key key, ModifierKeys modifiers)
     {
-        Key.F12 => stop,
+        const ModifierKeys supported = ModifierKeys.Control | ModifierKeys.Shift | ModifierKeys.Alt;
+        if ((modifiers & ~supported) != 0 || !Allowed(key, true)) return false;
+        if ((modifiers & ModifierKeys.Alt) != 0 && key is Key.F4 or Key.Space) return false;
+        return key != Key.Delete || (modifiers & (ModifierKeys.Control | ModifierKeys.Alt))
+            != (ModifierKeys.Control | ModifierKeys.Alt);
+    }
+
+    public static string Label(Key key, ModifierKeys modifiers) =>
+        ((modifiers & ModifierKeys.Control) != 0 ? "Ctrl+" : "") +
+        ((modifiers & ModifierKeys.Shift) != 0 ? "Shift+" : "") +
+        ((modifiers & ModifierKeys.Alt) != 0 ? "Alt+" : "") + Label(key);
+
+    public static bool Allowed(Key key, bool control) => key switch
+    {
+        Key.F12 => control,
         >= Key.F1 and <= Key.F11 or >= Key.D0 and <= Key.D9 or >= Key.A and <= Key.Z
             or >= Key.NumPad0 and <= Key.NumPad9 or Key.Home or Key.End or Key.Insert
             or Key.Delete or Key.PageUp or Key.PageDown or Key.Space or Key.Left or Key.Right
@@ -84,8 +103,9 @@ sealed record TurnSettings(int Tolerance = 3, Key Align = Key.F8, Key Stop = Key
     [JsonIgnore]
     public bool Valid => Tolerance is >= Min and <= Max &&
         ValidInterval(IntervalSeconds) && ValidManualDelay(ManualDelaySeconds) &&
-        new[] { Align, Stop, Left, Right }.Distinct().Count() == 4 &&
-        Allowed(Align, false) && Allowed(Stop, true) && Allowed(Left, false) && Allowed(Right, false) &&
+        (Align, AlignModifiers) != (Stop, StopModifiers) &&
+        AllowedControl(Align, AlignModifiers) && AllowedControl(Stop, StopModifiers) &&
+        Left != Right && !ControlUses(Left) && !ControlUses(Right) && Allowed(Left, false) && Allowed(Right, false) &&
         ValidExtras(LeftExtraKeys) && ValidExtras(RightExtraKeys);
 
     public static bool ValidInterval(decimal seconds) =>

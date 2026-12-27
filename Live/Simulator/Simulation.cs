@@ -66,7 +66,8 @@ sealed class Simulation : ITurnKeys
     public bool ManualInputActive => manual.Count > 0;
     public double LastManualInputAt { get; private set; } = double.NegativeInfinity;
     public bool ModifiersDown => false;
-    public bool CancelRequested { get; private set; }
+    readonly HashSet<Key> stops = new();
+    public bool CancelRequested => stops.Count != 0;
     public bool Down(Key key) => manual.Contains(key);
     public bool Focused(nint window, Target target) => Active && window == scene.Handle && target == scene;
 
@@ -101,8 +102,11 @@ sealed class Simulation : ITurnKeys
     public void Input(Key key, bool down)
     {
         if (key == Key.F8) { if (down) Toggle(); return; }
-        if (key == Key.F12)
-            CancelRequested = down;
+        if (key is Key.F12 or Key.Escape)
+        {
+            if (down) stops.Add(key);
+            else stops.Remove(key);
+        }
         else if (key is Key.Q or Key.E)
         {
             if (!(down ? manual.Add(key) : manual.Remove(key))) return;

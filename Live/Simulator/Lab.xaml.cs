@@ -40,7 +40,7 @@ public partial class Lab : Window
         {
             // The simulated keys are local. Keep tracking when the user
             // checks another window, but never leave a physical key held.
-            foreach (var key in new[]{Key.Q,Key.E,Key.F12}) Sim.Input(key, false);
+            foreach (var key in new[]{Key.Q,Key.E,Key.F12,Key.Escape}) Sim.Input(key, false);
         };
         Closed += (_,_) => timer.Stop();
         Step(0);
