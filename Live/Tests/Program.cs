@@ -674,18 +674,88 @@ finally
 const ModifierKeys ctrl = ModifierKeys.Control, shift = ModifierKeys.Shift, alt = ModifierKeys.Alt;
 {
     using var input = new GameKeys();
+    var turn = new TurnController(new PhysicalTestKeys(input));
+    input.AlignPressed += (_, version) => turn.Toggle(12, TurnController.Now, version);
+    input.StopPressed += turn.CancelIfRequested;
+    void Remote(Key key, bool up = false, nuint tag = 0) =>
+        input.ProcessKeyboard(KeyInterop.VirtualKeyFromKey(key), up ? 0x90 : 0x10, tag);
+
+    Remote(Key.F8);
+    Check(turn.Enabled, "Remote F8 starts alignment");
+    Remote(Key.F8);
+    Check(turn.Enabled, "Remote F8 repeat does not toggle");
+    Remote(Key.F8, up: true);
+    Remote(Key.F8);
+    Remote(Key.F8, up: true);
+    Check(!turn.Enabled, "Second remote F8 stops alignment");
+    foreach (var key in new[] { Key.F12, Key.Escape })
+    {
+        Remote(Key.F8);
+        Remote(Key.F8, up: true);
+        int version = input.CancelVersion;
+        Remote(key);
+        Remote(key);
+        Check(!turn.Enabled && input.CancelRequested && input.CancelVersion == version + 1, $"Remote {key} cancels once");
+        Remote(key, up: true);
+        Check(!input.CancelRequested, $"Remote {key} released");
+    }
+
+    input.SetControlKeys(new(Align: Key.Q) { AlignModifiers = ctrl, StopModifiers = ctrl | shift });
+    Remote(Key.LeftCtrl);
+    Remote(Key.Q, tag: 0x514C4956);
+    Check(!turn.Enabled, "Ignore our own turn key even during a remote chord");
+    Remote(Key.Q);
+    Check(turn.Enabled && input.ModifiersDown, "Remote Ctrl+Q");
+    Remote(Key.LeftCtrl, up: true);
+    Remote(Key.Q, up: true);
+    Remote(Key.LeftCtrl);
+    Remote(Key.RightShift);
+    Remote(Key.Q);
+    Remote(Key.RightShift, up: true);
+    Remote(Key.Q);
+    Remote(Key.Q, up: true);
+    Check(turn.Enabled, "Changing modifiers during remote repeat cannot trigger a shortcut");
+    Remote(Key.RightShift);
+    Remote(Key.F12);
+    Remote(Key.F12, up: true);
+    Remote(Key.RightShift, up: true);
+    Remote(Key.LeftCtrl, up: true);
+    Check(!turn.Enabled && !input.CancelRequested && double.IsNegativeInfinity(input.LastManualInputAt),
+        "Remote stop chord works without changing manual delay");
+    input.ProcessKeyboard(0x51, 0, 0); // physical Q
+    Remote(Key.Q);
+    Remote(Key.Q, up: true);
+    Check(input.ManualInputActive, "Remote release preserves held physical key");
+    input.ProcessKeyboard(0x51, 0x80, 0);
+    Check(!input.ManualInputActive, "Physical release clears manual input");
+
+    // The physical F12 was pressed without modifiers and never matched the stop chord.
+    input.SetControlKeys(new() { StopModifiers = alt });
+    int f12 = KeyInterop.VirtualKeyFromKey(Key.F12);
+    input.ProcessKeyboard(f12, 0, 0);
+    Remote(Key.LeftAlt);
+    input.ProcessKeyboard(f12, 0x32, 1); // injected, lower integrity, Alt down
+    Check(input.CancelRequested, "Remote Alt+F12 with an external input tag");
+    input.ProcessKeyboard(f12, 0xB2, 1);
+    Check(!input.CancelRequested && input.ManualInputActive, "Only the remote stop chord was released");
+    Remote(Key.LeftAlt, up: true);
+    input.ProcessKeyboard(f12, 0x80, 0);
+    Console.WriteLine("Remote shortcuts, repeats, cancellation and physical input isolation passed.");
+}
+{
+    using var input = new GameKeys();
     void Press(Key key, int flags = 0, nuint tag = 0) => input.ProcessKeyboard(KeyInterop.VirtualKeyFromKey(key), flags, tag);
     void Up(Key key) => Press(key, 0x80);
     int toggles = 0, stops = 0;
     input.AlignPressed += (_, _) => toggles++;
     input.StopPressed += () => stops++;
     input.SetControlKeys(new(Align: Key.F));
-    Press(Key.F, 0x10);
+    Press(Key.W, 0x10);
     Press(Key.F, 0, 0x514C4956);
-    Press(Key.Escape, 0x10);
+    Press(Key.Escape, 0x10, 0x514C4956);
     Press(Key.Q, 0, 0x514C4956);
     Check(toggles == 0 && stops == 0 && double.IsNegativeInfinity(input.LastManualInputAt) &&
-        !input.ManualInputActive, "Ignore injected and tagged input");
+        !input.ManualInputActive, "Ignore unrelated injected keys and our own tagged input");
     Press(Key.F);
     Press(Key.F);
     Up(Key.F);

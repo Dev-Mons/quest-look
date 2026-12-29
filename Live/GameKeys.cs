@@ -21,6 +21,7 @@ interface ITurnKeys
 sealed class GameKeys : ITurnKeys, IDisposable
 {
     const uint InputTag = 0x514C4956;
+    const int Injected = 0x10, KeyUp = 0x80;
     const int LeftMouse = 1, RightMouse = 2, MiddleMouse = 4, XMouse1 = 5, XMouse2 = 6;
 
     // Win64 INPUT contains an 8-byte header and a 32-byte union.
@@ -46,7 +47,21 @@ sealed class GameKeys : ITurnKeys, IDisposable
     [DllImport("user32", SetLastError = true)] static extern uint SendInput(uint count, ref Input input, int size);
     [DllImport("user32")] static extern uint MapVirtualKeyW(uint key, uint mapType);
 
-    readonly double[] physicalDownAt = new double[256];
+    // A key-up clears only the press and stop chord from the same input source.
+    sealed class KeyState
+    {
+        public readonly double[] DownAt = new double[256];
+        public volatile int HeldStop;
+        public bool Held(int vk) => Volatile.Read(ref DownAt[vk]) != 0;
+
+        public void Release(int vk)
+        {
+            if (vk == HeldStop) HeldStop = 0;
+            Volatile.Write(ref DownAt[vk], 0);
+        }
+    }
+
+    readonly KeyState physical = new(), software = new();
     readonly InputHook keyboardHook, mouseHook;
     volatile Dispatcher? inputDispatcher;
     Thread? inputThread;
@@ -56,11 +71,11 @@ sealed class GameKeys : ITurnKeys, IDisposable
     volatile string? lastSendError;
     volatile TurnSettings controls = new();
     int cancelVersion;
-    volatile int heldStop;
     public event Action? StopPressed;
     public event Action<nint, int>? AlignPressed;
     public int CancelVersion => Volatile.Read(ref cancelVersion);
-    public bool CancelRequested => Held(0x1B) || (Held(heldStop) && PhysicalModifiers == controls.StopModifiers);
+    public bool CancelRequested => Held(0x1B) ||
+        ((physical.HeldStop != 0 || software.HeldStop != 0) && HeldModifiers == controls.StopModifiers);
     public void SetControlKeys(TurnSettings settings) => controls = settings;
 
     double lastManualInputAt = double.NegativeInfinity;
@@ -95,9 +110,9 @@ sealed class GameKeys : ITurnKeys, IDisposable
             mouse = SetWindowsHookExW(14, mouseHook, module, 0); // WH_MOUSE_LL
             if (mouse == 0) throw new System.ComponentModel.Win32Exception();
             double now = TurnController.Now;
-            for (int vk = 1; vk < physicalDownAt.Length; vk++)
+            for (int vk = 1; vk < physical.DownAt.Length; vk++)
                 if (vk is not (0x10 or 0x11 or 0x12) && Down(vk))
-                    Volatile.Write(ref physicalDownAt[vk], now);
+                    Volatile.Write(ref physical.DownAt[vk], now);
             monitorError = null;
             // Recover missed releases even while OFF, when the controller
             // does not poll manual input. Keep state changes on the hook pump.
@@ -136,52 +151,59 @@ sealed class GameKeys : ITurnKeys, IDisposable
         return CallNextHookEx(0, code, message, data);
     }
 
-    // Positive timestamps are manual input. Negative ones track a matched
-    // shortcut until key-up, including repeats after its modifiers change.
-    bool Held(int vk) => Volatile.Read(ref physicalDownAt[vk]) != 0;
-    static readonly int[] ModifierVks = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
+    // Positive timestamps are manual input. Negative ones track keys for
+    // shortcut matching and repeat suppression only.
+    bool Held(int vk) => physical.Held(vk) || software.Held(vk);
+    static readonly int[] ModifierVks = [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
 
-    ModifierKeys PhysicalModifiers =>
-        (Held(0xA0) || Held(0xA1) ? ModifierKeys.Shift : 0) |
-        (Held(0xA2) || Held(0xA3) ? ModifierKeys.Control : 0) |
-        (Held(0xA4) || Held(0xA5) ? ModifierKeys.Alt : 0) |
+    ModifierKeys HeldModifiers =>
+        (Held(0x10) || Held(0xA0) || Held(0xA1) ? ModifierKeys.Shift : 0) |
+        (Held(0x11) || Held(0xA2) || Held(0xA3) ? ModifierKeys.Control : 0) |
+        (Held(0x12) || Held(0xA4) || Held(0xA5) ? ModifierKeys.Alt : 0) |
         (Held(0x5B) || Held(0x5C) ? ModifierKeys.Windows : 0);
 
     internal void ProcessKeyboard(int vk, int flags, nuint tag)
     {
-        if (vk is <= 0 or >= 256 || (flags & 0x10) != 0 || tag == InputTag) return;
-        bool down = (flags & 0x80) == 0;
-        double previous = Volatile.Read(ref physicalDownAt[vk]);
+        if (vk is <= 0 or >= 256 || tag == InputTag) return;
+        bool injected = (flags & Injected) != 0;
+        var state = injected ? software : physical;
+        bool down = (flags & KeyUp) == 0;
+        double previous = Volatile.Read(ref state.DownAt[vk]);
         if (!down || previous != 0)
         {
-            if (!down && vk == heldStop) heldStop = 0;
-            if (previous < 0) Volatile.Write(ref physicalDownAt[vk], down ? -TurnController.Now : 0);
-            else if (previous > 0) RecordPhysical(vk, down);
+            if (previous > 0) RecordPhysical(vk, down);
+            else if (!down) state.Release(vk);
+            else Volatile.Write(ref state.DownAt[vk], -TurnController.Now);
             return;
         }
 
         var binding = controls;
-        var modifiers = PhysicalModifiers;
-        bool stop = vk == 0x1B || (vk == KeyInterop.VirtualKeyFromKey(binding.Stop) && modifiers == binding.StopModifiers);
-        bool align = vk == KeyInterop.VirtualKeyFromKey(binding.Align) && modifiers == binding.AlignModifiers;
-        if (!stop && !align)
+        bool stopKey = vk == KeyInterop.VirtualKeyFromKey(binding.Stop);
+        bool alignKey = vk == KeyInterop.VirtualKeyFromKey(binding.Align);
+        // Parsec can inject shortcuts. Keep unrelated software input out of manual tracking.
+        if (injected && vk != 0x1B && !stopKey && !alignKey && !ModifierVks.Contains(vk)) return;
+        var modifiers = HeldModifiers;
+        bool stop = vk == 0x1B || (stopKey && modifiers == binding.StopModifiers);
+        bool align = alignKey && modifiers == binding.AlignModifiers;
+        if (!injected && !stop && !align)
         {
             RecordPhysical(vk, true);
             return;
         }
 
         double stamp = -TurnController.Now;
-        Volatile.Write(ref physicalDownAt[vk], stamp);
+        Volatile.Write(ref state.DownAt[vk], stamp);
         if (stop)
         {
-            if (vk != 0x1B) heldStop = vk;
+            if (vk != 0x1B) state.HeldStop = vk;
             // The watchdog and capture thread also see taps completed between ticks.
             Interlocked.Increment(ref cancelVersion);
             StopPressed?.Invoke();
             return;
         }
+        if (!align) return;
         foreach (int modifier in ModifierVks)
-            if (Held(modifier)) Volatile.Write(ref physicalDownAt[modifier], stamp);
+            if (physical.Held(modifier)) Volatile.Write(ref physical.DownAt[modifier], stamp);
         AlignPressed?.Invoke(GetForegroundWindow(), CancelVersion);
     }
 
@@ -206,14 +228,13 @@ sealed class GameKeys : ITurnKeys, IDisposable
         return CallNextHookEx(0, code, message, data);
     }
 
-    bool MouseHeld() => Volatile.Read(ref physicalDownAt[LeftMouse]) != 0 ||
-        Volatile.Read(ref physicalDownAt[RightMouse]) != 0 || Volatile.Read(ref physicalDownAt[MiddleMouse]) != 0 ||
-        Volatile.Read(ref physicalDownAt[XMouse1]) != 0 || Volatile.Read(ref physicalDownAt[XMouse2]) != 0;
+    bool MouseHeld() => physical.Held(LeftMouse) || physical.Held(RightMouse) || physical.Held(MiddleMouse) ||
+        physical.Held(XMouse1) || physical.Held(XMouse2);
 
     void RecordPhysical(int vk, bool down)
     {
         double now = TurnController.Now;
-        Volatile.Write(ref physicalDownAt[vk], down ? now : 0);
+        Volatile.Write(ref physical.DownAt[vk], down ? now : 0);
         Volatile.Write(ref lastManualInputAt, now);
     }
 
@@ -223,8 +244,8 @@ sealed class GameKeys : ITurnKeys, IDisposable
     {
         get
         {
-            for (int vk = 1; vk < physicalDownAt.Length; vk++)
-                if (Volatile.Read(ref physicalDownAt[vk]) > 0) return true;
+            for (int vk = 1; vk < physical.DownAt.Length; vk++)
+                if (Volatile.Read(ref physical.DownAt[vk]) > 0) return true;
             return false;
         }
     }
@@ -232,16 +253,21 @@ sealed class GameKeys : ITurnKeys, IDisposable
     void RecoverMissedReleases()
     {
         double now = TurnController.Now;
-        for (int vk = 1; vk < physicalDownAt.Length; vk++)
+        RecoverMissedReleases(physical, now);
+        RecoverMissedReleases(software, now);
+    }
+
+    static void RecoverMissedReleases(KeyState state, double now)
+    {
+        for (int vk = 1; vk < state.DownAt.Length; vk++)
         {
-            double since = physicalDownAt[vk];
+            double since = state.DownAt[vk];
             if (since == 0) continue;
             // Allow keyboard repeats to refresh keys whose async state was
             // cleared by a synthetic turn release.
             double grace = vk <= XMouse2 ? 75 : 1250;
             if (now - Math.Abs(since) < grace || Down(vk)) continue;
-            if (vk == heldStop) heldStop = 0;
-            Volatile.Write(ref physicalDownAt[vk], 0);
+            state.Release(vk);
         }
     }
 
@@ -277,7 +303,7 @@ sealed class GameKeys : ITurnKeys, IDisposable
         (target.Manual ? GetAncestor(WindowFromPoint(new(target.X, target.Y)), 2) : target.Handle) == window;
 
     internal static bool Down(int vk) => GetAsyncKeyState(vk) < 0;
-    public bool ModifiersDown => PhysicalModifiers != ModifierKeys.None ||
+    public bool ModifiersDown => HeldModifiers != ModifierKeys.None ||
         Down(0x10) || Down(0x11) || Down(0x12) || Down(0x5B) || Down(0x5C);
     public bool Down(Key key) => Down(KeyInterop.VirtualKeyFromKey(key));
 
